@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 610 405" fill="none">
+  <title>Cutaway of a mechanical drive with its silver platter, read head and copper voice coil</title>
+  <defs>
+    <linearGradient id="frame" x2=".2" y2="1">
+      <stop stop-color="#929493"/><stop offset=".36" stop-color="#474949"/><stop offset="1" stop-color="#232526"/>
+    </linearGradient>
+    <linearGradient id="steel" x2=".3" y2="1">
+      <stop stop-color="white"/><stop offset=".28" stop-color="#abaeaf"/><stop offset=".45" stop-color="#faf9f4"/><stop offset=".69" stop-color="#c1c3c1"/><stop offset="1" stop-color="#838785"/>
+    </linearGradient>
+    <linearGradient id="disc" x2=".92" y2=".6">
+      <stop stop-color="#8e969c"/><stop offset=".2" stop-color="#e6e8e4"/><stop offset=".41" stop-color="#bbc3c6"/><stop offset=".63" stop-color="#b6b9ba"/><stop offset=".86" stop-color="#fcfbf3"/><stop offset="1" stop-color="#a0a4a7"/>
+    </linearGradient>
+    <linearGradient id="copper" x2=".04" y2="1">
+      <stop stop-color="#762b0c"/><stop offset=".22" stop-color="#f99a56"/><stop offset=".5" stop-color="#ba4c16"/><stop offset=".83" stop-color="#ffb259"/><stop offset="1" stop-color="#a13713"/>
+    </linearGradient>
+    <radialGradient id="hub">
+      <stop stop-color="#fbfafa"/><stop offset=".7" stop-color="#a5aaac"/><stop offset=".84" stop-color="#e4e5dd"/><stop offset="1" stop-color="#787e7c"/>
+    </radialGradient>
+    <filter id="shadow" x="-.3" y="-.3" width="1.6" height="1.8">
+      <feDropShadow dx="2" dy="10" stdDeviation="10" flood-opacity=".21"/>
+    </filter>
+    <filter id="lift">
+      <feDropShadow dx="1" dy="4" stdDeviation="2" flood-opacity=".45"/>
+    </filter>
+    <g id="bolt">
+      <circle r="7" fill="#181b1c" stroke="#818585"/>
+      <circle r="5.2" fill="url(#steel)"/>
+      <path d="M-3 0h6M-1.5 2.6l3-5.2m0 5.2-3-5.2" stroke="#202327" stroke-width="1.7"/>
+    </g>
+    <g id="rings" stroke="#323b41" stroke-opacity=".28" stroke-width=".55">
+      <circle r="130"/><circle r="127"/><circle r="124"/><circle r="121"/><circle r="118"/>
+      <circle r="115"/><circle r="112"/><circle r="109"/><circle r="106"/><circle r="103"/>
+    </g>
+    <g id="flare">
+      <path d="M0 0 -128 -48A137 137 0 0 1-26-134Z" fill="#607080" opacity=".22"/>
+      <path d="M0 0 -115 -74A137 137 0 0 1-53-126Z" fill="#455160" opacity=".16"/>
+      <path d="M0 0 45 -129A137 137 0 0 1 124 -58Z" fill="white" opacity=".3"/>
+      <path d="M0 0 71 -117A137 137 0 0 1 106 -87Z" fill="white" opacity=".62"/>
+      <path d="M0 0 87 -105 92 -101Z" fill="white" opacity=".92"/>
+    </g>
+  </defs>
+  <g transform="translate(86 46) rotate(-8 220 155)">
+    <rect x="1" y="7" width="441" height="311" rx="24" fill="#151718" filter="url(#shadow)"/>
+    <rect width="442" height="311" rx="23" fill="url(#frame)" stroke="#252627" stroke-width="2"/>
+    <rect x="5" y="5" width="432" height="301" rx="19" fill="#303437" stroke="#d0d1cd" stroke-width="2"/>
+    <path fill="#121618" stroke="#62666a" stroke-width="2" d="M36 11h370q-1 24 23 25v238q-22 0-23 24H34q0-21-22-23V36Q36 34 36 11Z"/>
+    <path fill="#40444a" d="M264 17h133l24 23v225l-24 24H257l49-86 9-76Z"/>
+    <path d="M299 18h90l29 28v74l-21 16h-74l-14-52-27-44Z" fill="#1f2326" stroke="#5f6365" stroke-width="2"/>
+    <g transform="translate(163 155)">
+      <circle r="145" stroke="#737679" stroke-width="3"/>
+      <circle r="139" cy="3" fill="#495159" stroke="#e4e6e1"/>
+      <circle r="137" fill="url(#disc)" stroke="#fff" stroke-width="2"/>
+      <use xlink:href="#flare"/><use xlink:href="#flare" transform="rotate(180)"/>
+      <use xlink:href="#rings"/><use xlink:href="#rings" transform="scale(.775)"/>
+      <use xlink:href="#rings" transform="scale(.59)"/><use xlink:href="#rings" transform="scale(.447)"/>
+      <circle r="133" stroke="#fff" stroke-width="1.4"/><circle r="66" stroke="white" stroke-opacity=".55"/>
+      <circle r="46" fill="#53585c" stroke="#fff" stroke-width="1.6"/>
+      <circle r="42" fill="url(#steel)" stroke="#202325" stroke-width="1.7"/>
+      <circle r="23" fill="url(#hub)" stroke="#53575a" stroke-width="1.5"/>
+      <circle r="12" fill="#434649" stroke="#ecece6" stroke-width="2"/>
+      <circle r="8" fill="url(#steel)"/><circle r="4.7" fill="#202324"/>
+      <use xlink:href="#bolt" x="32"/><use xlink:href="#bolt" x="-32"/>
+      <use xlink:href="#bolt" x="16" y="28"/><use xlink:href="#bolt" x="16" y="-28"/>
+      <use xlink:href="#bolt" x="-16" y="28"/><use xlink:href="#bolt" x="-16" y="-28"/>
+    </g>
+    <path fill="#b3af97" d="M273 39h26l32 33-15 18-13-5Z"/>
+    <path d="M310 27h79l17 17v43h-43l-23-31h-19Z" stroke="#aeafaa" fill="#53585a"/>
+    <path stroke="#d4d2c8" stroke-width="3" d="M333 34h55m-52 6h52m-50 6h52m-49 6h48"/>
+    <rect x="365" y="56" width="30" height="22" rx="3" fill="#181b1b"/>
+    <path d="M397 113c-46-1-69-18-61-59" stroke="#471b09" stroke-width="28"/>
+    <path d="M397 113c-46-1-69-18-61-59" stroke="url(#copper)" stroke-width="25"/>
+    <path d="M397 113c-46-1-69-18-61-59" stroke="#f7c870" stroke-width="16" stroke-dasharray="1 5" opacity=".55"/>
+    <path d="M315 279q69 1 94-54l11-67-43-20-81 97Z" stroke="#15171a" stroke-width="7" fill="#24282b"/>
+    <g transform="translate(328 174) rotate(36)" filter="url(#lift)">
+      <path d="M16-19 65-54Q96 0 65 54L16 19Z" fill="#222629" stroke="url(#steel)" stroke-width="5"/>
+      <path d="M24 0 62-37Q80 0 62 37Z" stroke="url(#copper)" stroke-width="14" stroke-linejoin="round"/>
+      <path d="M24 0 62-37Q80 0 62 37Z" stroke="#f08c43" stroke-width="1.4" stroke-linejoin="round"/>
+      <path d="M-112-6-5-23Q18-26 24 0 19 26-5 23L-112 7 -133 4V-3Z" fill="url(#steel)" stroke="#606464" stroke-width="1.8"/>
+      <path d="M-94-2-49-10Q-34-10-34 0T-49 10L-94 3Z" fill="#828989" stroke="#faf9f5" stroke-width="2"/>
+      <path d="m-134-4-23 3 2 4 22 2Z" stroke="#555b5c" fill="#f6f7ef"/>
+      <path d="M-152 2 -118 5 -16 20" stroke="#bb591f" stroke-width="2"/>
+      <rect x="-158" y="-4" width="10" height="9" rx="1" fill="#e95721" stroke="#373636"/>
+      <circle r="24" fill="url(#hub)" stroke="#383d3f" stroke-width="2"/>
+      <circle r="16" stroke="#25292a" stroke-width="5"/><circle r="10" fill="url(#steel)"/>
+      <use xlink:href="#bolt"/>
+    </g>
+    <path d="M291 280h42m-36-6h36m-29-6h29" stroke="#b1b2af" stroke-width="2"/>
+    <use xlink:href="#bolt" x="19" y="19"/><use xlink:href="#bolt" x="423" y="19"/>
+    <use xlink:href="#bolt" x="19" y="292"/><use xlink:href="#bolt" x="423" y="292"/>
+    <use xlink:href="#bolt" x="224" y="12"/><use xlink:href="#bolt" x="224" y="298"/>
+    <use xlink:href="#bolt" x="396" y="39"/><use xlink:href="#bolt" x="411" y="267"/>
+  </g>
+  <g font-family="Consolas,monospace" font-size="12" letter-spacing="1.2" fill="#363939">
+    <text x="12" y="57">PLATTER</text>
+    <text x="600" text-anchor="end" y="356">VOICE COIL</text>
+    <path d="M12 66h93l72 69m421 211h-75l-58-100" fill="none" stroke="#f55323" stroke-width="1.5"/>
+    <g fill="#fa5321" stroke="#fff" stroke-width="1.5"><circle cx="177" cy="135" r="5"/><circle cx="465" cy="246" r="5"/></g>
+  </g>
+</svg>

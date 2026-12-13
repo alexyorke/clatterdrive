@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workloads · ClatterDrive</title>
+  <meta name="description" content="Compare a single large write, a folder of small files, fragmented writes and repeated flushes.">
+  <link rel="icon" href="../../mark.svg">
+  <link rel="stylesheet" href="../../site.css">
+  <style>
+    .scenarios {display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-top:20px}
+    .scenario {display:flex; flex-direction:column; scroll-margin:20px}
+    .scenario h2 {font-size:26px; margin-bottom:12px}
+    .scenario:target {border-color:var(--hot)}
+    .scenario p {flex:1}
+    .scenario a {font-size:14px}
+    .scenario dl {grid-template-columns:repeat(3,1fr); margin:10px 0 15px}
+    .legend {font-size:14px}
+    .legend span::before {content:""; display:inline-block; width:10px; height:10px; margin:0 6px 0 0; background:var(--hot)}
+    .legend span+span::before {background:#354447; margin-left:16px}
+    .compare {display:grid; grid-template-columns:215px 1fr 4ch; align-items:center; gap:12px; font-size:15px; margin-top:10px}
+    .compare b {text-align:right; font:15px var(--mono)}
+    .bar-bg {height:16px; background:#eeeee9}
+    .bar-bg i {display:block; height:100%; background:#354447}
+    .bar-bg i i {background:var(--hot)}
+    pre {margin:16px 0}
+    @media(max-width:800px){
+      .scenarios {grid-template-columns:1fr}
+      .compare {grid-template-columns:1fr 4ch; gap:4px}
+      .bar-bg {grid-row:2; grid-column:1/-1}
+      .scenario dd {font-size:16px}
+    }
+  </style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="../../index.html"><img src="../../mark.svg" width="35" height="35" alt="">ClatterDrive</a>
+    <nav aria-label="Main">
+      <a href="../../index.html">Listen</a>
+      <a href="../../audio/lab/index.html">Drive Lab</a>
+      <a aria-current="page" href="../../audio/workloads/index.html">Workloads</a>
+      <a href="../../mh-thrash-lab.html">Synth</a>
+      <a href="../../start.html">Get started</a>
+    </nav>
+    <a class="github" href="https://github.com/alexyorke/clatterdrive">GitHub ↗</a>
+  </div>
+</header>
+<main id="main" class="wrap">
+<section class="intro">
+  <div class="tag">Workloads &nbsp; / &nbsp; Desktop drive in a case</div>
+  <h1>One big file or 96 small ones?</h1>
+  <p>Listen for the gaps between clicks. A folder of tiny files can keep the arm busier than one much larger write. Each new name means extra work for the directory and journal.</p>
+</section>
+<section class="panel">
+  <div class="row">
+    <h3>What moved the arm?</h3>
+    <div class="legend"><span>Metadata &amp; journal</span> <span>Other events</span></div>
+  </div>
+  <p class="note">Each bar counts simulated storage events. Select a name to jump to the clip. A single host request can cause several events.</p>
+<!-- comparison -->
+</section>
+<div class="scenarios">
+<!-- scenarios -->
+</div>
+<p class="note">The renderer adds pauses between commands so you can hear individual sounds. It preserves the timing within a command. Clips have independent level limits. Their durations include a trailing pause and don’t measure throughput.</p>
+<div class="section split">
+  <section>
+    <h2>Change the workload</h2>
+    <p>Try doubling the number of small files in <code>tools/capture_workload_audio.py</code>. Run this command from a checkout and compare the new event counts with the originals.</p>
+    <pre>uv run python -m tools.capture_workload_audio --output-dir .runtime/my-clips</pre>
+    <a class="more" href="../../start.html">Set up the project →</a>
+  </section>
+  <section>
+    <h2>Try a bare drive</h2>
+    <p>Compare the small files above with a scripted series of metadata seeks. This changes both the request pattern and the mounting. Use Drive Lab to keep the mount fixed.</p>
+    <audio controls preload="metadata" src="../metadata-storm.wav" aria-label="Scripted metadata requests"></audio>
+    <a class="more" href="../lab/index.html">Open Drive Lab →</a>
+  </section>
+</div>
+</main>
+<footer class="wrap">
+  <span>ClatterDrive &nbsp; / &nbsp; HDD simulator</span>
+  <a href="../../start.html">Run locally</a>
+  <a href="https://github.com/alexyorke/clatterdrive/blob/master/docs/firmware.md">Physics &amp; sources ↗</a>
+  <a href="https://github.com/alexyorke/clatterdrive/issues">Report an issue ↗</a>
+</footer>
+<script>
+  for (const player of document.querySelectorAll("audio")) {
+    player.onplay = () => {
+      for (const other of document.querySelectorAll("audio")) {
+        if (other !== player) other.pause();
+      }
+    };
+  }
+</script>
+</body>
+</html>

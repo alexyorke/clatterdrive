@@ -1,113 +1,112 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ClatterDrive · Drive lab</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#10191a;color:#f1f4ec;font:16px/1.5 "Segoe UI",system-ui,sans-serif}main{width:min(980px,94%);margin:36px auto 50px}header,.split,.fields,.drives,.chapters{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{border-bottom:1px solid #405054;padding-bottom:16px;margin-bottom:28px}small,.eyebrow{font:12px/1.6 Consolas,monospace;color:#a2b6b4;letter-spacing:.1em;text-transform:uppercase}.brand{font-weight:700;letter-spacing:.02em}.brand span{color:#8de5cb}h1{font-size:clamp(28px,4.4vw,44px);letter-spacing:-.04em;line-height:1.1;margin:6px 0 12px}.subtitle,p{color:#bfcfce;margin:8px 0 14px}.drives,.chapters{justify-content:flex-start;gap:8px}button{font:inherit;font-size:14px;cursor:pointer;border-radius:6px;padding:9px 14px;color:#dfefee;border:1px solid #475756;background:#162122}button:hover{border-color:#91e5d3;background:#1c3432}button[aria-pressed=true]{background:#96e5ce;color:#142322;border-color:#96e5ce}button:focus-visible,a:focus-visible{outline:2px solid #f7bd73;outline-offset:3px}article{background:#162223;border:1px solid #334647;border-radius:14px;padding:20px;margin:18px 0}audio{width:100%;height:38px;margin:20px 0 12px;color-scheme:dark}#state{font-weight:600;font-size:18px}.time{font-family:Consolas,monospace;color:#ffcb83}canvas{display:block;width:100%;height:230px;margin:12px 0 8px;background:#10191a;border-radius:7px}#overview{height:132px;cursor:crosshair;touch-action:none}#overview:focus-visible{outline:1px solid #96e5ce}.fields{padding-top:16px;border-top:1px solid #405054;margin-top:18px;gap:14px}.fields div{flex:1 1 auto;min-width:99px}.fields b{display:block;font:500 18px/1.5 Consolas,monospace}.key{font-size:14px;color:#bfcfce;display:flex;gap:16px;flex-wrap:wrap}.key span:nth-child(1){color:#86e3c7}.key span:nth-child(2){color:#f5bd76}footer{font-size:14px;color:#99afad}a{color:#a0e6d5}#hint{font-size:13px;margin-bottom:0}strong{color:#f0f2ec} @media(max-width:550px){article{padding:12px}main{margin-top:16px}button{padding:8px 9px;font-size:13px}.fields div{flex-basis:40%}.key{gap:8px}header{margin-bottom:16px}}
-</style>
-<main>
-<header><div class="brand"><span>◉</span> &nbsp; ClatterDrive</div><small>Drive lab &nbsp; / &nbsp; 7,200 RPM</small></header>
-<div class="eyebrow">Simulated firmware · Bare drive</div>
-<h1>Hear the arm move</h1>
-<p>Each drive idles, seeks to random addresses, then reads 192 MiB in one pass. The traces below come from the same model that generated the sound.</p>
-<div class="drives"><button id="wd" aria-pressed="true">Ultrastar HC550</button><button id="sg" aria-pressed="false">IronWolf Pro 16 TB</button></div>
-<article>
-<div class="split"><div id="state">Idle</div><div class="time" id="time">0.000 s</div></div>
-<audio controls preload="metadata" id="player"></audio>
-<div class="chapters"><button data-t="0">Idle · 0 s</button><button data-t="2">Random seeks · 2 s</button><button data-t="6.5">Sequential read · 6.5 s</button></div>
-<canvas id="overview" tabindex="0" role="slider" aria-label="Seek through the recording in seconds" aria-valuemin="0" aria-valuenow="0"></canvas>
-<div class="split"><small>100 ms around the playhead</small><div class="key"><span>● Arm position</span><span>● Coil current</span></div></div>
-<canvas id="detail" aria-label="Magnified arm position and voice-coil current"></canvas>
-<div class="fields">
-<div><small>Arm stroke</small><b id="position"></b></div>
-<div><small>Coil current</small><b id="current"></b></div>
-<div><small>Start block</small><b id="lba"></b></div>
-<div><small>Surface</small><b id="head"></b></div>
-<div><small>Servo time</small><b id="servo"></b></div>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Drive Lab · ClatterDrive</title>
+  <meta name="description" content="Hear the same workload on two 7,200 RPM drives and inspect simulated head motion, seek current and sector timing.">
+  <link rel="icon" href="../../mark.svg">
+  <link rel="stylesheet" href="../../site.css">
+  <style>
+    .dark {margin-top:20px}
+    .dark .btn,select {padding:6px 11px; min-height:38px; font-size:14px}
+    select {background:#2c3234; border-color:#727d7b}
+    #time,.key span+span {color:#ff9169}
+    .key span:first-child {color:var(--mint)}
+    .key {font-size:14px}
+    canvas {display:block; width:100%; height:230px; margin:12px 0 18px; background:#141718; border-radius:7px}
+    #overview {height:132px; cursor:crosshair; touch-action:none; margin-top:20px}
+    .stroke {display:flex; align-items:center; gap:12px; margin:20px 0}
+    meter {flex:1; height:14px; min-width:0}
+    #contrast {color:var(--rust); font-weight:bold}
+    @media(max-width:550px){.row {gap:8px} .btn,.dark .btn {padding-inline:8px; font-size:13px} dl {grid-template-columns:1fr 1fr}}
+  </style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="../../index.html"><img src="../../mark.svg" width="35" height="35" alt="">ClatterDrive</a>
+    <nav aria-label="Main">
+      <a href="../../index.html">Listen</a>
+      <a aria-current="page" href="../../audio/lab/index.html">Drive Lab</a>
+      <a href="../../audio/workloads/index.html">Workloads</a>
+      <a href="../../mh-thrash-lab.html">Synth</a>
+      <a href="../../start.html">Get started</a>
+    </nav>
+    <a class="github" href="https://github.com/alexyorke/clatterdrive">GitHub ↗</a>
+  </div>
+</header>
+<main id="main" class="wrap">
+<section class="intro">
+  <div class="tag">Drive Lab &nbsp; / &nbsp; 7,200 RPM</div>
+  <h1>Inside a seek</h1>
+  <p>Play the same test on two drives. Watch the arm cross the platter as the current changes direction. Switch drives mid-clip to compare the same moment.</p>
+</section>
+<div class="row">
+  <div class="row">
+    <button class="btn" id="wd" aria-pressed="true">WD Ultrastar HC550</button>
+    <button class="btn" id="sg" aria-pressed="false">IronWolf Pro 16 TB</button>
+  </div>
+  <small id="contrast"></small>
 </div>
-<p id="hint">Click the overview or use its arrow keys to inspect a seek. Shift + arrow moves by 1 ms. The block, surface and servo time refer to the latest media pass.</p>
-</article>
-<footer><strong id="contrast"></strong> &nbsp; Each clip uses one overall gain. Compare seeking with idle within the same clip. Levels are relative and do not predict sound pressure in your room.
-<p>The overview shows motion across the platter. The small graph resolves acceleration and braking. Positive current drives the arm inward. The traces sample the diagnostic renderer at 14.7 kHz. Browser playback timing can vary.</p>
-<a href="../../firmware.md">Model and sources</a> &nbsp; · &nbsp; <a id="wav" download>Download WAV</a> &nbsp; · &nbsp; <a id="json" download>Controller trace</a></footer>
+<section class="dark" aria-label="Synchronized traces">
+  <div class="row"><h3 id="state">Idle</h3><output aria-live="off" id="time">0.000 s</output></div>
+  <audio controls preload="metadata" id="player" aria-label="Drive benchmark"></audio>
+  <div class="row">
+    <div class="row chapters">
+      <button class="btn" data-t="0">Idle · 0 s</button>
+      <button class="btn" data-t="2">Random seeks · 2 s</button>
+      <button class="btn" data-t="6.5">Long read · 6.5 s</button>
+    </div>
+    <label>Speed <select id="rate"><option value="1">1×</option><option value=".5">½×</option><option value=".25">¼×</option></select></label>
+  </div>
+  <p role="alert" hidden id="error">Couldn’t play the clip. Use the WAV link below or try the play button again.</p>
+  <canvas id="overview" tabindex="0" role="slider" aria-label="Time in recording" aria-valuemin="0" aria-valuenow="0"></canvas>
+  <div class="row">
+    <small>100 ms around the cursor</small>
+    <div class="key"><span>● Arm position</span> &nbsp; <span>● Coil current</span></div>
+  </div>
+  <canvas id="detail" aria-label="Arm position above and signed coil current below, centered on playback time"></canvas>
+  <dl>
+    <div><dt>Arm stroke</dt><dd id="position">—</dd></div>
+    <div><dt>Coil current</dt><dd id="current">—</dd></div>
+    <div><dt>Start block</dt><dd id="lba">—</dd></div>
+    <div><dt>Surface</dt><dd id="head">—</dd></div>
+    <div><dt>Servo time</dt><dd id="servo">—</dd></div>
+  </dl>
+  <div class="stroke"><small>Outer</small><meter id="stroke" min="0" max="100" value="0" aria-label="Percent of arm stroke"></meter><small>Inner</small></div>
+  <div class="row">
+    <div class="row">
+      <button class="btn" id="before">−1 ms</button>
+      <button class="btn" id="first">Inspect first seek</button>
+      <button class="btn" id="after">+1 ms</button>
+    </div>
+    <div class="row"><a id="wav" href="Ultrastar.wav" download>WAV ↓</a><a id="json" href="Ultrastar-events.json" download>Event JSON ↓</a></div>
+  </div>
+</section>
+<p class="note">Drag across the top chart or focus it and use ← and → to move 100 ms. Hold Shift for 1 ms. The last three values describe the latest media pass. The graphs follow the browser clock, which can round playback times.</p>
+<section class="split section">
+  <div>
+    <h2>Catch the braking pulse</h2>
+    <p>Choose <strong>Inspect first seek</strong>. Step forward 1 ms at a time. Positive current accelerates the arm inward. The coil then reverses force so the head can settle above its track. The sector still has to rotate into reach.</p>
+    <p>At 6.5 seconds the drive reads 192 MiB in order. The arm barely moves after the initial jump, even as the surface number and start block change.</p>
+  </div>
+  <div>
+    <h2>Compare the change</h2>
+    <p>Each bare-drive render uses one gain from start to finish. Compare the rise from idle to seeking within each clip. The number above the player is the A-weighted difference. Your speaker volume sets the level in the room.</p>
+    <p>Both tests use seed <span id="seed">719</span>. Their request spacing follows separate drive profiles. The traces sample the diagnostic renderer at 14.7 kHz.</p>
+    <div class="actions"><a class="btn" href="https://github.com/alexyorke/clatterdrive/blob/master/docs/experiments.md#make-a-shareable-drive-lab">Render your own ↗</a><a class="btn" href="../workloads/index.html">Try file operations →</a></div>
+  </div>
+</section>
 </main>
+<footer class="wrap">
+  <span>ClatterDrive &nbsp; / &nbsp; HDD simulator</span>
+  <a href="../../start.html">Run locally</a>
+  <a href="https://github.com/alexyorke/clatterdrive/blob/master/docs/firmware.md">Physics &amp; sources ↗</a>
+  <a href="https://github.com/alexyorke/clatterdrive/issues">Report an issue ↗</a>
+</footer>
 <script src="recordings.js"></script>
-<script>
-"use strict";
-const $=id=>document.getElementById(id), player=$("player"), rate=14700;
-let series,trace,duration,overview,dragging=false;
-function surface(id){
-  const c=$(id), w=c.clientWidth,h=c.clientHeight,scale=window.devicePixelRatio||1;
-  if(c.width!==Math.round(w*scale)||c.height!==Math.round(h*scale)){c.width=Math.round(w*scale);c.height=Math.round(h*scale)}
-  const g=c.getContext("2d");g.setTransform(scale,0,0,scale,0,0);g.clearRect(0,0,w,h);
-  g.font="11px Consolas, monospace";g.lineWidth=1;return {c,g,w,h,left:w>550?75:61,right:w-16}
-}
-function rule(g,x1,y1,x2,y2,color){g.strokeStyle=color;g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.stroke()}
-function axes(plot,top,bottom,labels){
- const {g,left,right}=plot;g.fillStyle="#9dafad";g.textAlign="right";
- labels.forEach((s,i)=>{const y=top+i*(bottom-top)/(labels.length-1);g.fillText(s,left-8,y+4);rule(g,left,y,right,y,"#314241")});
-}
-function drawTrack(plot,offset,span,channel,top,bottom,color){
- const {g,left,right}=plot, count=right-left;g.strokeStyle=color;g.beginPath();let first=true;
- function line(x,v){const y=(channel?0.5-v/1.5:1-v)*(bottom-top)+top;if(first){g.moveTo(x,y);first=false}else g.lineTo(x,y)}
- for(let x=0;x<count;x++){
-  const a=Math.max(0,Math.floor((offset+x*span/count)*rate));
-  const b=Math.min(series.length/2,Math.max(a+1,Math.ceil((offset+(x+1)*span/count)*rate)));
-  if(a>=b||offset+(x+1)*span/count<0)continue;
-  let lo=Infinity,hi=-Infinity;
-  for(let i=a;i<b;i++){const v=series[i*2+channel]/30000;lo=Math.min(lo,v);hi=Math.max(hi,v)}
-  line(x+left,lo);line(x+left,hi);
- }
- g.stroke();
-}
-function overviewChart(){
- const p=surface("overview"),{g,left,right,w,h}=p;
- axes(p,14,h-25,["Inner","50%","Outer"]);
- g.textAlign="center";g.fillStyle="#a3b6b4";
- for(let i=0;i<=Math.floor(duration);i+=w<510?2:1){
-  let x=left+i*(right-left)/duration;rule(g,x,14,x,h-25,"#263739");g.fillText(i+" s",x,h-8)
- }
- drawTrack(p,0,duration,0,14,h-25,"#89dfc6");
- const copy=document.createElement("canvas");copy.width=p.c.width;copy.height=p.c.height;copy.getContext("2d").drawImage(p.c,0,0);
- overview={...p,copy};
-}
-function draw(){
- const t=player.currentTime||0, p=overview, x=p.left+(p.right-p.left)*t/duration;
- p.g.clearRect(0,0,p.w,p.h);p.g.drawImage(p.copy,0,0,p.w,p.h);
- rule(p.g,x,4,x,p.h-20,"#fff7e9");p.c.setAttribute("aria-valuenow",t.toFixed(3));
- const q=surface("detail"),{g,left,right}=q;
- axes(q,16,89,["Inner","50%","Outer"]);axes(q,119,193,["+0.75 A","0 A","−0.75 A"]);
- g.textAlign="center";g.fillStyle="#a3b6b4";
- for(let i=-2;i<=2;i++){const u=left+(i+2)*(right-left)/4;rule(g,u,12,u,195,i===0?"#e4f7ef":"#314241");g.fillText((i>0?"+":"")+i*25+(i===0?" ms":""),u,217)}
- drawTrack(q,t-0.05,0.1,0,16,89,"#89dfc6");drawTrack(q,t-0.05,0.1,1,119,193,"#f5bd76");
- const idx=Math.min(series.length/2-1,Math.round(t*rate))*2;
- let e=null;
- for(const row of trace.events){if(row[0]>t)break;e=row}
- const dt=e?(t-e[0])*1000:0;
- let phase="Idle";
- if(e&&dt<e[3]+e[4]+e[5])phase=dt<e[3]?"Positioning":dt<e[3]+e[4]?"Waiting for sector":"Reading";
- else if(t>=2&&t<6)phase="Between seeks";
- $("state").textContent=phase;$("time").textContent=t.toFixed(3)+" s";
- $("position").textContent=(series[idx]/300).toFixed(2)+"%";$("current").textContent=(series[idx+1]/30000).toFixed(3)+" A";
- $("lba").textContent=e?e[1].toLocaleString("en-US"):"—";$("head").textContent=e?e[2]:"—";$("servo").textContent=e?e[3].toFixed(2)+" ms":"—";
-}
-function select(name){
- player.pause();trace=recordings[name];series=new Int16Array(Uint8Array.from(atob(trace.samples),c=>c.charCodeAt(0)).buffer);
- duration=series.length/(2*rate);player.src=name+".wav";
- $("overview").setAttribute("aria-valuemax",duration.toFixed(3));$("wd").setAttribute("aria-pressed",name==="Ultrastar");$("sg").setAttribute("aria-pressed",name==="IronWolf");
- $("contrast").textContent="Seeking averaged "+(name==="Ultrastar"?"15.85":"4.03")+" dB above idle after A-weighting.";
- $("wav").href=name+".wav";$("json").href=name+"-events.json";overviewChart();draw();
-}
-function seek(t){player.currentTime=Math.max(0,Math.min(t,duration));draw()}
-function scrub(e){const {c,left,right}=overview;seek((e.clientX-c.getBoundingClientRect().left-left)/(right-left)*duration)}
-function step(){draw();if(!player.paused)requestAnimationFrame(step)}
-$("wd").onclick=()=>select("Ultrastar");$("sg").onclick=()=>select("IronWolf");
-document.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>{seek(Number(b.dataset.t));player.play()});
-$("overview").onpointerdown=e=>{dragging=true;e.target.setPointerCapture(e.pointerId);scrub(e)};
-$("overview").onpointermove=e=>{if(dragging)scrub(e)};
-$("overview").onlostpointercapture=()=>{dragging=false};
-$("overview").onkeydown=e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();seek(player.currentTime+(e.key==="ArrowLeft"?-1:1)*(e.shiftKey ? 0.001 : 0.1))}};
-player.onplay=step;player.onseeked=draw;player.onpause=draw;player.onended=draw;
-window.onresize=()=>{overviewChart();draw()};select("Ultrastar");
-</script>
+<script src="lab.js"></script>
+</body>
 </html>

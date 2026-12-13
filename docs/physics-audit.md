@@ -1,108 +1,51 @@
-# Runtime physics audit, 2026-09-19
+[Documentation](README.md) / Engineering history / September 19, 2026
 
-This is a source-backed consistency audit, not a claim of measured acoustic
-accuracy. All 31 runtime Python modules (approximately 10,900 lines before
-edits) were read in full. Launcher profile/settings boundaries, relevant tests,
-and audio tools were inspected selectively; their entire source trees were not
-audited line by line.
+# Runtime physics audit
 
-## Coverage ledger
+The audit covered 31 runtime Python modules, roughly 10,900 lines at the time. It checked whether the model followed physical constraints and preserved event timing. It also sampled launcher settings, tests and tools. The [current model](firmware.md) adds a sampled servo, head switches, zone skew and explicit retries to this earlier work.
 
-| Partition | Modules | Evidence and disposition |
+## Coverage
+
+| Subsystem | Modules read | Main question |
 | --- | ---: | --- |
-| Audio | 7 | Full read; corrected rate dependence, stationary rotor force, parking completion, and physical event interpretation |
-| HDD | 4 | Full read; corrected throughput units, transition ordering, cache telemetry, and read-ahead state |
-| Profiles and hardware priors | 2 | Full read; corrected SATA queue depth and contact terminology |
-| Scheduler and storage events | 3 | Full read; extended physical telemetry; scheduling approximations retained |
-| Filesystem | 5 | Full read; prior persistence fixes retained; synthetic metadata model documented below |
-| Frontends, app, config, entry points | 7 | Full read; prior block completion fixes retained; WebDAV workflow tested |
-| Runtime | 3 | Full read; no additional physics correction identified |
+| Audio | 7 | Do filters and resonators behave consistently across sample rates and during parking? |
+| Disk model | 4 | Are throughput units, transitions, cache state and read-ahead consistent? |
+| Profiles and priors | 2 | Are the queue depth and terminology plausible? |
+| Scheduling and events | 3 | Does the renderer receive enough information about physical movement? |
+| Filesystem | 5 | Do metadata assumptions preserve earlier persistence fixes? |
+| Frontends and configuration | 7 | Does WebDAV exercise the intended disk path? |
+| Runtime | 3 | Do supporting utilities affect the physical model? |
 
-Stopping condition: complete the runtime source inspection, fix reproducible
-inconsistencies supported by physical constraints, and validate regressions.
-Measurement-dependent unknowns remain explicit rather than being replaced by
-invented precision. See also the [earlier reliability review](realism-reliability-notes.md).
+## Corrections and evidence
 
-## Physical evidence and corrections
+### Power and parking
 
-- Seagate distinguishes unloaded heads at full spindle speed from standby with
-  a stopped spindle. Background head unloading now preserves RPM. Parking now
-  completes its motion and settling stages, reaches the parked state, and
-  excites the mechanical stop. Cancelled power transitions cannot complete over
-  a newer transition; telemetry is emitted after its elapsed time.
-  [IronWolf product manual, section 2.5.4](https://www.seagate.com/content/dam/seagate/migrated-assets/www-content/product-content/ironwolf/en-us/docs/100804010b.pdf)
-- Published sustained rates are MB/s, not MiB/s. Transfer times and inferred
-  sectors per revolution now use decimal megabytes. This corrects the former
-  4.86 percent rate overstatement without changing persisted capacity units.
-  [IronWolf Pro product manual, table 4](https://www.seagate.com/content/dam/seagate/assets/products/nas-drives/ironwolf-pro-hard-drive/files/Seagate_IronWolf_Pro_SATA_Product_Manual_24-20-16-12TB_206815300B.pdf)
-- SATA NCQ tags span 0 through 31. Two SATA profiles incorrectly allowed 64
-  queued commands; both now use 32. Seek and rotational positioning remain
-  separate latency terms.
-  [Intel/Seagate NCQ white paper](https://www.seagate.com/docs/pdf/whitepaper/D2c_tech_paper_intc-stx_sata_ncq.pdf)
-- Discrete resonator poles and filter decay depend on sample rate. Modal force
-  increments now scale with the time step; noise filters and transient decays
-  retain their reference time constants at other sample rates. Stopped rotors
-  no longer produce periodic excitation. The legacy startup filter calibration
-  remains referenced to 22,050 Hz; running filters use 44,100 Hz.
-  [Smith, modal expansion](https://www.dsprelated.com/freebooks/pasp/Modal_Expansion.html),
-  [Sachs, single-pole filter](https://www.dsprelated.com/showarticle/779/ten-little-algorithms-part-2-the-single-pole-low-pass-filter)
-- Foreground physical events now carry signed radial displacement, absolute
-  target position, positioning delay, and initial track fraction. Small seeks
-  are not enlarged to an arbitrary minimum stroke. Actual transfer duration is
-  retained, starts after positioning, and ends without a synthetic activity
-  tail. A read satisfied entirely by cache emits no mechanical transfer event.
-- The workload mapper no longer invents extra seeks and transfers for requests
-  whose extents were already simulated. Physical commands no longer receive
-  directory-size, fragmentation, queue-depth, or repetition-based force bias.
-  Legacy hand-authored demo events retain their compatibility behavior.
-- Adaptive read-ahead window state now survives the latency/cache wrapper.
-  Repeated startup telemetry no longer restarts the startup envelope, and an
-  access that already waited for readiness no longer requests another spinup.
+The [IronWolf manual, section 2.5.4](https://www.seagate.com/content/dam/seagate/migrated-assets/www-content/product-content/ironwolf/en-us/docs/100804010b.pdf) distinguishes unloaded heads at full speed from standby with a stopped spindle. The revised unload preserves RPM. Parking completes movement and settling, reaches the parked state and excites the stop. Transition telemetry follows elapsed time. A cancelled transition can no longer finish over a newer one. Repeated startup samples preserve the envelope, and a request that waited for readiness avoids another spin-up.
 
-## Validation and reference policy
+### Throughput and queueing
 
-New regressions exercise sample-rate consistency, stationary excitation,
-parking, startup continuity, cancelled transitions, cache silence, signed
-seeks, adaptive cache state, small seeks, long transfers, positioning delay,
-decimal throughput, and SATA queue depth.
+The [IronWolf Pro manual, table 4](https://www.seagate.com/content/dam/seagate/assets/products/nas-drives/ironwolf-pro-hard-drive/files/Seagate_IronWolf_Pro_SATA_Product_Manual_24-20-16-12TB_206815300B.pdf) gives sustained transfer rates in decimal MB/s. Using binary MiB/s had overstated the rate by 4.86%. The correction updated transfer times and inferred sectors per turn while preserving volume capacity units.
 
-The two generated startup/power-cycle demo WAVs and their documentation copies
-were refreshed. No real recording or metadata-storm golden was changed. Demo
-spectral comparisons now encode both sides as PCM16: floating-point versus
-16-bit quantization had changed magnitude-weighted spectral features despite
-waveform agreement within one quantization step. Tolerances were not loosened.
-Independent startup bounds and the unchanged metadata golden remain checks.
+The [Intel and Seagate NCQ paper](https://www.seagate.com/docs/pdf/whitepaper/D2c_tech_paper_intc-stx_sata_ncq.pdf) defines 32 command tags. Two SATA presets previously permitted 64. The model now caps these at 32, separates seeking from rotational wait and retains the adaptive read-ahead window across calls.
 
-Final validation: 210 tests passed through `scripts/test.ps1`; the separate
-audio benchmark passed all six startup acceptance checks, with metadata-golden
-correlation 0.999605 and RMS difference 0.007083. `scripts/lint.ps1` passed
-compile checks, Ruff, Vulture, and Mypy (66 source files). The source-backend
-Windows WebDAV end-to-end check passed and produced nonempty audio and event
-traces. Packaged launchers, mapped-drive integration, and speaker listening were
-not validated in this pass.
+### Signal generation
 
-## Remaining approximations and measurement gaps
+The renderer scales modal excitation with the time step. Noise filters and transient envelopes keep their time constants at other sample rates. The earlier startup filters used 22,050 Hz as a reference and the running filters used 44,100 Hz. A stopped rotor produces no periodic excitation. See [Smith on modal expansion](https://www.dsprelated.com/freebooks/pasp/Modal_Expansion.html) and [Sachs on single-pole filters](https://www.dsprelated.com/showarticle/779/ten-little-algorithms-part-2-the-single-pole-low-pass-filter).
 
-- Servo force, mode gains, mounting response, and output level are normalized,
-  not calibrated SI force or sound pressure. Some profile mass/gain descriptors
-  are not used in the equations. A matching recording and measured transfer
-  functions are needed for per-drive acoustic validation.
-- Startup audio and storage readiness use distinct models. Readiness reconciles
-  audio state, but accelerated storage latency is not a complete time-scaling
-  of the acoustic model.
-- Controller update cadence is not a vendor servo-wedge implementation. The
-  sequential boundary proxy does not distinguish head switches from cylinder
-  steps. Background and hand-authored events lack the full foreground position
-  telemetry.
-- Zone layout, skew, read-ahead speculation, cache lifetimes, background scans,
-  and retries approximate firmware. Read-ahead does not account for every
-  speculative physical read. Cache capacity is represented by limited spans.
-- Filesystem directory growth, virtual blocks, writeback clustering, and journal
-  behavior are workload approximations, not an on-disk filesystem replica or
-  full crash-consistency model.
-- Thermal behavior, detailed air-bearing dynamics, calibrated aerodynamic
-  noise, and individual drive/mount tolerances require measurements beyond the
-  available public specifications.
+Physical events gained signed displacement, target position, positioning delay and initial track fraction. Small seeks keep their actual size. Transfers start after positioning and end at their computed duration. A full cache hit emits no transfer. The workload mapper stopped adding duplicate seeks and applying extra force based on fragmentation, directory size, queue depth or repetition. Hand-authored events retained their compatibility path.
 
-Sources were consulted on 2026-09-19. Only public links are retained; no remote
-recording or reference bundle was downloaded during this audit.
+## Evidence from that revision
+
+The Windows run passed 210 tests, six startup checks, lint and type checks across 66 source files, and a source WebDAV end-to-end run with audio and event traces. Metadata correlation was 0.999605 and RMS difference was 0.007083. The review did not exercise packaged launchers, mapped drives or speaker playback.
+
+The startup and power-cycle demo fixtures and their documentation copies changed. The metadata fixture and independent recording stayed fixed. The comparison encoded both sides as PCM16 because even a single quantization step could change a magnitude-weighted spectral statistic. Acceptance limits stayed fixed.
+
+## What remained uncertain
+
+That revision used a proxy for sequential boundaries and limited spans for cache capacity. It lacked vendor-specific servo timing and full position telemetry for some background work. Subsequent changes address several of those gaps. The following still require caution.
+
+- Published timing and sound power cannot determine individual mode gains, mounting response, thermal behavior, head aerodynamics or manufacturing tolerances.
+- A volume’s virtual block layout, directory growth, journal and writeback clustering approximate a filesystem. Host files and simulated allocation state have separate durability boundaries.
+- Storage readiness, the standalone startup reference and accelerated playback cover different timing paths. Compare like workloads before interpreting a result.
+
+[Earlier reliability review](realism-reliability-notes.md) · [Current playback checks](realtime-audio.md)

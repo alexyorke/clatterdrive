@@ -1,230 +1,103 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ClatterDrive MH Thrash Lab</title>
+  <title>Seek synth · ClatterDrive</title>
+  <meta name="description" content="Create a loop of mechanical clicks in the browser. Adjust the timing, force and resonances, then export the WAV and settings.">
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="site.css">
   <style>
-    :root {
-      --bg: #091018;
-      --panel: #101925;
-      --line: #233343;
-      --ink: #eaf2f8;
-      --muted: #8ea3b7;
-      --good: #92e4ba;
-      --warn: #ffb46e;
-      --accent: #67d2ff;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      color: var(--ink);
-      font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
-      background:
-        radial-gradient(circle at 15% 0%, rgba(125, 213, 255, 0.12), transparent 24%),
-        radial-gradient(circle at 100% 0%, rgba(255, 180, 110, 0.10), transparent 22%),
-        linear-gradient(180deg, #091018, #0b121a 72%);
-    }
-    .shell {
-      max-width: 1420px;
-      margin: 0 auto;
-      padding: 24px;
-      display: grid;
-      gap: 18px;
-    }
-    .panel {
-      background: linear-gradient(180deg, rgba(20, 33, 49, 0.94), rgba(12, 20, 30, 0.98));
-      border: 1px solid var(--line);
-      border-radius: 20px;
-      overflow: hidden;
-      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.34);
-    }
-    .head {
-      padding: 18px 20px 14px;
-      border-bottom: 1px solid rgba(255,255,255,0.05);
-    }
-    .body {
-      padding: 18px 20px 20px;
-    }
-    h1, h2, h3, p { margin: 0; }
-    h1 { font-size: 28px; }
-    h2 { font-size: 18px; }
-    h3 { font-size: 15px; }
-    .lede {
-      margin-top: 8px;
-      max-width: 88ch;
-      color: var(--muted);
-    }
-    .toolbar {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      align-items: center;
-    }
-    button {
-      appearance: none;
-      border: 0;
-      border-radius: 999px;
-      padding: 12px 16px;
-      background: linear-gradient(180deg, #8fdcff, #5bc6fb);
-      color: #04131d;
-      font-weight: 700;
-      cursor: pointer;
-      box-shadow: 0 10px 22px rgba(91,198,251,0.16);
-    }
-    button.secondary {
-      background: linear-gradient(180deg, #2a3849, #1a2734);
-      color: var(--ink);
-      border: 1px solid rgba(255,255,255,0.08);
-      box-shadow: none;
-    }
-    .status {
-      color: var(--good);
-      font-weight: 600;
-      min-height: 1.4em;
-    }
-    .small {
-      color: var(--muted);
-      font-size: 12px;
-      margin-top: 4px;
-    }
-    .layout {
-      display: grid;
-      grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
-      gap: 18px;
-      align-items: start;
-    }
-    .controls {
-      display: grid;
-      gap: 14px;
-    }
-    .section {
-      padding: 14px;
-      border-radius: 16px;
-      background: rgba(8,13,20,0.54);
-      border: 1px solid rgba(255,255,255,0.05);
-      display: grid;
-      gap: 12px;
-    }
-    .section-grid {
-      display: grid;
-      gap: 10px;
-    }
-    .control {
-      display: grid;
-      gap: 6px;
-    }
-    .label-row {
-      display: flex;
-      justify-content: space-between;
-      gap: 12px;
-      align-items: baseline;
-    }
-    .label-row span:last-child {
-      color: var(--accent);
-      font-variant-numeric: tabular-nums;
-    }
-    input[type="range"] {
-      width: 100%;
-      accent-color: var(--accent);
-    }
-    .right {
-      display: grid;
-      gap: 16px;
-    }
-    .preview-card {
-      padding: 16px;
-      border-radius: 16px;
-      background: rgba(8,13,20,0.54);
-      border: 1px solid rgba(255,255,255,0.05);
-      display: grid;
-      gap: 12px;
-    }
-    audio {
-      width: 100%;
-    }
-    pre {
-      margin: 0;
-      padding: 12px;
-      border-radius: 12px;
-      background: #09111a;
-      border: 1px solid rgba(255,255,255,0.06);
-      color: #d8e4ef;
-      font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
-      overflow: auto;
-    }
-    label.inline {
-      display: inline-flex;
-      gap: 8px;
-      align-items: center;
-      color: var(--muted);
-      font-size: 13px;
-    }
-    @media (max-width: 1100px) {
-      .layout {
-        grid-template-columns: 1fr;
-      }
-    }
+    .split {align-items:start}
+    .split>div {position:sticky; top:15px; min-width:0}
+    .console h2,.panel h2 {font-size:28px}
+    .console p {margin:18px 0 0}
+    .console a[aria-disabled] {opacity:.55}
+    .presets {padding-top:28px}
+    .presets details {margin-top:22px}
+    .section-grid {display:grid; grid-template-columns:1fr 1fr; gap:18px 22px}
+    .label-row {display:flex; justify-content:space-between; align-items:baseline; gap:6px; font-size:14px}
+    .label-row span:last-child {color:var(--rust); font-family:var(--mono)}
+    input[type=range] {width:100%; margin:6px 0 0; height:24px}
+    input[type=checkbox] {accent-color:var(--hot)}
+    pre {max-height:32vh; overflow:auto}
+    @media(max-width:860px),(max-height:680px){.split>div {position:static}}
+    @media(max-width:520px){.section-grid {grid-template-columns:1fr; gap:8px}}
   </style>
 </head>
 <body>
-  <div class="shell">
-    <section class="panel">
-      <div class="head">
-        <h1>ClatterDrive MH Thrash Lab</h1>
-        <p class="lede">This is the <code>MH More Shell</code> family turned into a live tuning page. It uses a short force-pulse exciter and a 3-regime packet scheduler, and the defaults reflect the current in-repo calibration state for procedural click/thrash tuning.</p>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="index.html"><img src="mark.svg" width="35" height="35" alt="">ClatterDrive</a>
+    <nav aria-label="Main">
+      <a href="index.html">Listen</a>
+      <a href="audio/lab/index.html">Drive Lab</a>
+      <a href="audio/workloads/index.html">Workloads</a>
+      <a aria-current="page" href="mh-thrash-lab.html">Synth</a>
+      <a href="start.html">Get started</a>
+    </nav>
+    <a class="github" href="https://github.com/alexyorke/clatterdrive">GitHub ↗</a>
+  </div>
+</header>
+<main id="main" class="wrap">
+<section class="intro">
+  <div class="tag">Seek synth &nbsp; / &nbsp; 24 kHz mono</div>
+  <h1>Build a loop of clicks</h1>
+  <p>Start the loop and change the gap between clicks. Try a longer decay to hear a hollow case ring. This small browser synth runs entirely on your device.</p>
+</section>
+<div class="split">
+  <div>
+    <section class="dark console">
+      <div class="row"><h2>Loop preview</h2><small>MH model</small></div>
+      <audio id="preview" controls loop aria-label="Synthesized loop"></audio>
+      <div class="row">
+        <button class="btn orange" id="renderBtn">Render loop</button>
+        <label><input type="checkbox" id="autoRender" checked> Auto-render</label>
+        <a id="save" download="clatterdrive-loop.wav">WAV ↓</a>
       </div>
-      <div class="body">
-        <div class="toolbar">
-          <button id="renderBtn">Render Loop</button>
-          <button class="secondary" id="copyBtn">Copy JSON</button>
-          <button class="secondary" id="resetBtn">Reset MH</button>
-          <label class="inline"><input type="checkbox" id="autoRender" checked> auto-render on slider change</label>
-          <div class="status" id="status">Not rendered yet.</div>
-        </div>
-        <div class="small">Tune the physical/model parameters, let the loop run, then copy the JSON if you want to compare or save a candidate state.</div>
-      </div>
+      <p class="note" role="status" id="status">Preparing the first loop…</p>
     </section>
-
-    <div class="layout">
-      <div class="controls" id="controls"></div>
-
-      <div class="right">
-        <section class="panel">
-          <div class="head">
-            <h2>Loop Preview</h2>
-            <p class="lede">This is a rendered loop, not real-time synthesis. That keeps it stable in a plain browser file and avoids the crackly callback problems from earlier pages.</p>
-          </div>
-          <div class="body">
-            <div class="preview-card">
-              <h3>Thrash Loop</h3>
-              <audio id="preview" controls loop></audio>
-              <div class="small">Click play after the first render. If the loop is already playing, new renders will swap in automatically.</div>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="head">
-            <h2>Current Parameters</h2>
-            <p class="lede">Only physical/model terms are exposed here: launch/brake pulse shape, modal frequencies, damping, body/center/air balance, seek-span variation, and 3-regime burst timing.</p>
-          </div>
-          <div class="body">
-            <pre id="jsonOut"></pre>
-          </div>
-        </section>
+    <div class="presets">
+      <h3>Starting points</h3>
+      <div class="actions">
+        <button class="btn" data-preset="slow">Sparse</button>
+        <button class="btn" data-preset="busy">Busy</button>
+        <button class="btn" data-preset="hollow">Hollow</button>
+        <button class="btn" data-preset="reset">Reset</button>
       </div>
+      <p class="note">Each starting point replaces your edits and renders a fresh loop. Reset restores the original MH settings.</p>
+      <div class="actions">
+        <button class="btn primary" id="saveParams">Save settings ↓</button>
+        <button class="btn" id="copyBtn">Copy JSON</button>
+      </div>
+      <details id="settings"><summary>View parameters</summary><pre id="jsonOut"></pre></details>
     </div>
   </div>
-
+  <section class="panel">
+    <h2>Shape the sound</h2>
+    <p class="note">Dense gap sets the spacing inside a burst. Mid and reset gaps separate bursts. T60 is how long a resonance takes to fade by 60 dB.</p>
+    <div id="controls"></div>
+  </section>
+</div>
+<section class="section split">
+  <h2>Where’s the motor?</h2>
+  <p>This experiment isolates the clicks. A repeatable schedule triggers short force pulses that excite six resonances. The settings describe this browser model only. For spindle noise and movement from the Python firmware, <a href="audio/lab/index.html">listen in Drive Lab</a>.</p>
+</section>
+</main>
+<footer class="wrap">
+  <span>ClatterDrive &nbsp; / &nbsp; HDD simulator</span>
+  <a href="start.html">Run locally</a>
+  <a href="https://github.com/alexyorke/clatterdrive/blob/master/docs/firmware.md">Physics &amp; sources ↗</a>
+  <a href="https://github.com/alexyorke/clatterdrive/issues">Report an issue ↗</a>
+</footer>
   <script>
     const TAU = Math.PI * 2;
     const sampleRate = 24000;
 
     const groups = [
       {
-        title: "Exciter",
+        title: "Force pulses",
         controls: [
           { key: "directMix", label: "Direct Impulse Mix", min: 0.00, max: 0.20, step: 0.005 },
           { key: "pulseWidthMs", label: "Force Pulse Width (ms)", min: 0.04, max: 0.50, step: 0.005 },
@@ -239,7 +112,7 @@
         ],
       },
       {
-        title: "Thrash Timing",
+        title: "Timing between clicks",
         controls: [
           { key: "loopDurationS", label: "Loop Duration (s)", min: 2.4, max: 6.0, step: 0.1 },
           { key: "denseGapMs", label: "Dense Gap (ms)", min: 8, max: 38, step: 1 },
@@ -254,7 +127,7 @@
         ],
       },
       {
-        title: "Ringy Family",
+        title: "Ringing clicks",
         controls: [
           { key: "ringyLaunchScale", label: "Ringy Launch Scale", min: 0.45, max: 1.10, step: 0.01 },
           { key: "ringyBrakeDelayMs", label: "Ringy Brake Delay (ms)", min: 0.16, max: 1.40, step: 0.01 },
@@ -264,7 +137,7 @@
         ],
       },
       {
-        title: "Body Modes",
+        title: "Low frequencies · drive body",
         controls: [
           { key: "body1Hz", label: "Body 1 Hz", min: 380, max: 700, step: 1 },
           { key: "body1Gain", label: "Body 1 Gain", min: 0.10, max: 0.95, step: 0.01 },
@@ -275,7 +148,7 @@
         ],
       },
       {
-        title: "Click Center",
+        title: "Mid frequencies · click",
         controls: [
           { key: "center1Hz", label: "Center 1 Hz", min: 900, max: 1600, step: 1 },
           { key: "center1Gain", label: "Center 1 Gain", min: 0.00, max: 1.20, step: 0.01 },
@@ -286,7 +159,7 @@
         ],
       },
       {
-        title: "Air Tip",
+        title: "High frequencies · air",
         controls: [
           { key: "air1Hz", label: "Air 1 Hz", min: 2400, max: 4200, step: 1 },
           { key: "air1Gain", label: "Air 1 Gain", min: 0.00, max: 0.22, step: 0.005 },
@@ -377,23 +250,23 @@
       return Math.min(Math.max(value, lo), hi);
     }
 
-    function formatValue(value, step) {
-      const decimals = step >= 1 ? 0 : Math.max(0, String(step).split(".")[1]?.length ?? 0);
-      return Number(value).toFixed(decimals);
+    function formatValue(value) {
+      return String(Number(value.toFixed(5)));
     }
 
     function buildControls() {
       const root = document.getElementById("controls");
-      for (const group of groups) {
-        const section = document.createElement("section");
+      for (const group of [groups[1],groups[0],...groups.slice(2)]) {
+        const section = document.createElement("details");
+        section.open = group === groups[1];
         section.className = "section";
-        const title = document.createElement("h3");
+        const title = document.createElement("summary");
         title.textContent = group.title;
         section.appendChild(title);
         const grid = document.createElement("div");
         grid.className = "section-grid";
         for (const spec of group.controls) {
-          const row = document.createElement("div");
+          const row = document.createElement("label");
           row.className = "control";
           const labelRow = document.createElement("div");
           labelRow.className = "label-row";
@@ -405,6 +278,8 @@
           labelRow.appendChild(value);
           const input = document.createElement("input");
           input.type = "range";
+          input.id = spec.key;
+          input.setAttribute("aria-label", spec.label);
           input.min = spec.min;
           input.max = spec.max;
           input.step = spec.step;
@@ -428,7 +303,7 @@
 
     function syncReadout(spec) {
       const node = document.getElementById(`${spec.key}-value`);
-      if (node) node.textContent = formatValue(state[spec.key], spec.step);
+      if (node) node.textContent = formatValue(state[spec.key]);
     }
 
     function syncAllReadouts() {
@@ -732,64 +607,81 @@
       return new Blob([buffer], { type: "audio/wav" });
     }
 
-    async function renderAndSwap() {
-      const status = document.getElementById("status");
-      status.textContent = "Rendering loop...";
-      const preview = document.getElementById("preview");
-      const wasPlaying = !preview.paused && !preview.ended;
-      const currentTime = preview.currentTime || 0;
-      const blob = encodeWav(renderLoop());
-      const url = URL.createObjectURL(blob);
-      preview.src = url;
-      if (currentUrl) URL.revokeObjectURL(currentUrl);
-      currentUrl = url;
-      preview.loop = true;
-      if (wasPlaying) {
-        try {
-          await preview.play();
-        } catch {
-          // ignore autoplay failure
-        }
-      } else if (currentTime > 0) {
-        preview.currentTime = Math.min(currentTime, Math.max(0, state.loopDurationS - 0.05));
+    const preview = document.getElementById("preview");
+    const statusLine = document.getElementById("status");
+    const auto = document.getElementById("autoRender");
+    const save = document.getElementById("save");
+    const presets = {
+      slow: {denseGapMs: 36, midGapMs: 138, packetLengthMean: 2, resetGapMs: 410},
+      busy: {denseGapMs: 9, midGapMs: 46, packetLengthMean: 9, resetProbability: 0.06},
+      hollow: {body1Hz: 405, body1T60: 90, body1Gain: 0.8, body2T60: 62, denseGapMs: 32}
+    };
+    function renderAndSwap() {
+      clearTimeout(renderTimer);
+      try {
+        const resume = !preview.paused;
+        const at = preview.currentTime;
+        const url = URL.createObjectURL(encodeWav(renderLoop()));
+        preview.src = url;
+        preview.currentTime = Math.min(at, state.loopDurationS - 0.05);
+        if (currentUrl) URL.revokeObjectURL(currentUrl);
+        currentUrl = save.href = url;
+        save.removeAttribute("aria-disabled");
+        statusLine.textContent = buildSchedule().length + " clicks in " + state.loopDurationS + " seconds";
+        if (resume) preview.play().catch(error => {
+          if (error.name !== "AbortError") statusLine.textContent = "Press play to resume.";
+        });
+      } catch (error) {
+        statusLine.textContent = "Couldn’t render the loop. " + error.message;
       }
-      status.textContent = "Rendered MH-family thrash loop.";
     }
 
     function scheduleAutoRender() {
-      if (!document.getElementById("autoRender").checked) return;
-      window.clearTimeout(renderTimer);
-      renderTimer = window.setTimeout(() => {
-        renderAndSwap().catch((error) => {
-          document.getElementById("status").textContent = `Render failed: ${error.message}`;
-        });
-      }, 140);
+      clearTimeout(renderTimer);
+      statusLine.textContent = "Settings changed. Render to update the audio.";
+      save.removeAttribute("href");
+      save.setAttribute("aria-disabled", "true");
+      if (auto.checked) renderTimer = setTimeout(renderAndSwap, 175);
     }
 
     buildControls();
     syncAllReadouts();
-
-    document.getElementById("renderBtn").addEventListener("click", () => {
-      renderAndSwap().catch((error) => {
-        document.getElementById("status").textContent = `Render failed: ${error.message}`;
-      });
+    renderAndSwap();
+    auto.onchange = () => {
+      if (auto.checked) renderAndSwap();
+      else clearTimeout(renderTimer);
+    };
+    document.getElementById("renderBtn").onclick = renderAndSwap;
+    document.querySelectorAll("[data-preset]").forEach(button => {
+      button.onclick = () => {
+        Object.assign(state, defaults, presets[button.dataset.preset]);
+        syncAllReadouts();
+        renderAndSwap();
+      };
     });
 
-    document.getElementById("copyBtn").addEventListener("click", () => {
-      navigator.clipboard.writeText(JSON.stringify(state, null, 2)).then(() => {
-        document.getElementById("status").textContent = "Copied MH thrash settings.";
-      }).catch(() => {
-        document.getElementById("status").textContent = "Copy failed.";
-      });
-    });
-
-    document.getElementById("resetBtn").addEventListener("click", () => {
-      Object.assign(state, defaults);
-      syncAllReadouts();
-      scheduleAutoRender();
-      document.getElementById("status").textContent = "Reset to MH baseline.";
-    });
-
+    document.getElementById("copyBtn").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(state, null, 2));
+        statusLine.textContent = "Copied settings.";
+      } catch {
+        document.getElementById("settings").open = true;
+        const range = document.createRange();
+        range.selectNodeContents(document.getElementById("jsonOut"));
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        statusLine.textContent = "JSON selected. Press Ctrl+C or ⌘C.";
+      }
+    };
+    document.getElementById("saveParams").onclick = () => {
+      const blob = new Blob([JSON.stringify(state, null, 2)], {type:"application/json"});
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "clatterdrive-synth.json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    };
   </script>
 </body>
 </html>

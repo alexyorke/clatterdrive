@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Get started · ClatterDrive</title>
+  <meta name="description" content="Build a command for your first ClatterDrive render, or run the local WebDAV server with your choice of drive, enclosure and audio output.">
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="site.css">
+  <style>
+    pre {margin:14px 0; user-select:all}
+    .panel {margin-top:16px; align-items:start}
+    label {display:block; font-size:14px; font-weight:bold; margin-bottom:14px}
+    select {display:block; font-weight:400; margin-top:5px; width:100%; min-width:0}
+    .split>div {min-width:0}
+    #filename {overflow-wrap:anywhere}
+    #purpose {color:var(--ink)}
+    .section.split[hidden] {display:none}
+  </style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="index.html"><img src="mark.svg" width="35" height="35" alt="">ClatterDrive</a>
+    <nav aria-label="Main">
+      <a href="index.html">Listen</a>
+      <a href="audio/lab/index.html">Drive Lab</a>
+      <a href="audio/workloads/index.html">Workloads</a>
+      <a href="mh-thrash-lab.html">Synth</a>
+      <a aria-current="page" href="start.html">Get started</a>
+    </nav>
+    <a class="github" href="https://github.com/alexyorke/clatterdrive">GitHub ↗</a>
+  </div>
+</header>
+<main id="main" class="wrap">
+<section class="intro">
+  <div class="tag">Get started &nbsp; / &nbsp; Windows, macOS &amp; Linux</div>
+  <h1>Run your own experiment</h1>
+  <p>Make a WAV without starting a server, or send real files through a simulated disk. These commands run on your computer. For a browser-only experiment, try the <a href="mh-thrash-lab.html">seek synth</a>.</p>
+</section>
+<section class="split section">
+  <div>
+    <h2>1. Get the code</h2>
+    <p>Install <a href="https://git-scm.com/downloads">Git</a> and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>. Run these lines in PowerShell or a terminal. The project uses Python 3.12 or newer.</p>
+    <p class="note">On Debian or Ubuntu, install <code>libportaudio2</code> if the audio library is missing. Already have a checkout? Start in its top folder and run just the last line.</p>
+  </div>
+  <div>
+    <pre id="setup">git clone https://github.com/alexyorke/clatterdrive.git
+cd clatterdrive
+uv sync --locked</pre>
+    <button class="btn" data-copy="setup">Copy setup</button>
+  </div>
+</section>
+<section class="section">
+  <h2>2. Choose an experiment</h2>
+  <div class="actions">
+    <button class="btn" id="offline" aria-pressed="true">Render a WAV</button>
+    <button class="btn" id="live" aria-pressed="false">Run a WebDAV drive</button>
+  </div>
+  <div class="split panel">
+    <div>
+      <label>Drive model
+        <select id="drive">
+          <option value="seagate_ironwolf_pro_16tb">IronWolf Pro 16 TB · 7,200 RPM</option>
+          <option value="wd_ultrastar_hc550">WD Ultrastar HC550 · 7,200 RPM</option>
+          <option value="desktop_7200_internal">Desktop · 7,200 RPM</option>
+          <option value="archive_5900_internal">Archive · 5,900 RPM</option>
+          <option value="enterprise_7200_bare">Enterprise · 7,200 RPM</option>
+          <option value="external_usb_enclosure">External USB · 5,400 RPM</option>
+        </select>
+      </label>
+      <div id="render-options">
+        <label>Random seed
+          <select id="seed"><option>719</option><option>113</option><option>42</option><option>2026</option></select>
+        </label>
+        <p class="note">Keep seed 719 to match Drive Lab. The benchmark always uses the bare mount. Change the seed to vary the block addresses and noise.</p>
+      </div>
+      <div id="serve-options" hidden>
+        <label>Mounting
+          <select id="mount">
+            <option value="mounted_in_case">Inside a PC case</option>
+            <option value="bare_drive_lab">Bare drive</option>
+            <option value="drive_on_desk">On a desk</option>
+            <option value="external_enclosure">External enclosure</option>
+          </select>
+        </label>
+        <label>Output
+          <select id="sound"><option value="live">Speakers and WAV</option><option value="off">WAV only</option></select>
+        </label>
+      </div>
+    </div>
+    <div>
+      <p id="purpose">Run this from the project folder to make a sound file and a matching event trace. A repeat run replaces the same two files.</p>
+      <pre id="cmd">uv run python -m tools.firmware_benchmark --profile seagate_ironwolf_pro_16tb --seed 719 --wav seagate_ironwolf_pro_16tb-719.wav --trace seagate_ironwolf_pro_16tb-719.json</pre>
+      <button class="btn primary" data-copy="cmd">Copy command</button>
+    </div>
+  </div>
+</section>
+<section class="section split" id="result">
+  <div>
+    <h2>3. Listen for the transition</h2>
+    <p>Open <strong id="filename">seagate_ironwolf_pro_16tb-719.wav</strong> in the project folder. The JSON next to it lists individual media passes. The terminal prints a summary.</p>
+  </div>
+  <div>
+    <p><strong>0–2 seconds</strong> &nbsp; Listen to the idle hum.</p>
+    <p><strong>2–6 seconds</strong> &nbsp; Random reads move the arm between tracks. Check <code>seek_minus_idle_db_a</code> for the change in level.</p>
+    <p><strong>6.5 seconds</strong> &nbsp; A 192 MiB read begins. Check <code>stream_MB_s</code> for simulated throughput.</p>
+  </div>
+</section>
+<section id="upload" hidden>
+  <div class="section split">
+    <div>
+      <h2>3. Send a file</h2>
+      <p>Leave the server running and open another terminal in the project folder. When the server prints its URL, run both lines. The first upload can wait for spin-up.</p>
+      <p>The commands upload a copy of the README as <code>demo.md</code> and read it back. Repeating them overwrites that demo file. In Windows PowerShell, use <code>curl.exe</code>.</p>
+    </div>
+    <div>
+      <div class="row">
+        <button class="btn" id="pwsh" aria-pressed="true">Windows</button>
+        <button class="btn" id="unix" aria-pressed="false">macOS / Linux</button>
+      </div>
+      <pre id="transfer"></pre>
+      <button class="btn" data-copy="transfer">Copy file test</button>
+    </div>
+  </div>
+  <div class="section split">
+    <h2>4. Stop and replay</h2>
+    <p>Press Ctrl+C in the server terminal and let it finish. Open <code>.runtime/session.wav</code> and <code>.runtime/events.json</code>. Copy both somewhere new before the next run to keep them. Change just the mounting to compare how the case affects the sound.</p>
+  </div>
+</section>
+<section class="section">
+  <h2>Help &amp; further reading</h2>
+  <details><summary>How do I make a shareable Drive Lab?</summary><p>Run <code>uv run python -m tools.generate_drive_lab --seed 42</code> in the checkout. Open <code>.runtime/drive-lab/index.html</code>. The file includes both WAVs, the graphs and controller traces. Send that one HTML file to share the experiment.</p></details>
+  <details><summary>I can’t hear anything</summary><p>Rendering writes a WAV without playing it. For live audio, run <code>uv run clatterdrive doctor</code> with the server stopped. Choose WAV only if the device is unavailable.</p></details>
+  <details><summary>Port 8080 is busy</summary><p>Stop the other instance or change the server’s port to 8090 and use that number in both file commands. Use a separate backing folder for each running instance.</p></details>
+  <details><summary>I want to use Finder or Explorer</summary><p>Choose the WebDAV option above. Follow the <a href="https://github.com/alexyorke/clatterdrive/blob/master/docs/usage.md">mounting and troubleshooting guide</a>. Work through the WebDAV address so the simulator sees each request.</p></details>
+  <div class="actions">
+    <a class="btn" href="https://github.com/alexyorke/clatterdrive/blob/master/docs/experiments.md">Experiment recipes ↗</a>
+    <a class="btn" href="https://github.com/alexyorke/clatterdrive/blob/master/docs/configuration.md">All options ↗</a>
+    <a class="btn" href="https://github.com/alexyorke/clatterdrive/blob/master/docs/development.md">Build &amp; contribute ↗</a>
+  </div>
+</section>
+</main>
+<footer class="wrap">
+  <span>ClatterDrive &nbsp; / &nbsp; HDD simulator</span>
+  <a href="start.html">Run locally</a>
+  <a href="https://github.com/alexyorke/clatterdrive/blob/master/docs/firmware.md">Physics &amp; sources ↗</a>
+  <a href="https://github.com/alexyorke/clatterdrive/issues">Report an issue ↗</a>
+</footer>
+<script src="start.js"></script>
+</body>
+</html>
