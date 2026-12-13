@@ -6,7 +6,7 @@ Model tiers used here:
   actuator position/velocity, and filter/modal states. These are state variables,
   though many use normalized units instead of SI units.
 - Plausible model: standard mechanical/audio shapes such as first-order motor
-  lag, cosine seek profiles, PID-like servo control, damped resonators, and
+  lag, trapezoidal seek velocity, voice-coil reaction, damped resonators, and
   filtered windage/bearing noise.
 - Artistic calibration: reserved audit tier for timbre-preserving terms that
   are not explainable as normalized mechanics or acoustics. The hardening path
@@ -39,10 +39,7 @@ MODEL_TIER_BY_FUNCTION: Mapping[str, str] = {
     "rotor_torque_balance": "physical_model",
     "exact_rotor_step": "physical_model",
     "step_spindle_motor": "physical_model",
-    "seek_reference": "physical_model",
-    "voice_coil_servo_step": "physical_model",
-    "voice_coil_servo_gains": "physical_model",
-    "step_actuator_mechanics": "physical_model",
+    "seek_motion": "physical_model",
     "spindle_airflow_source": "physical_model",
     "step_windage_noise": "physical_model",
     "bearing_vibration_source": "physical_model",
@@ -101,39 +98,6 @@ class SpindleStep:
     rpm_norm: float
     motor_reaction: float
     torque_balance: TorqueBalance
-
-
-@dataclass(frozen=True)
-class ServoGains:
-    kp: float
-    kd: float
-    ki: float
-
-
-@dataclass(frozen=True)
-class ServoStep:
-    integrator: float
-    torque_command: float
-
-
-@dataclass(frozen=True)
-class NormalizedMassDamper:
-    mass: float
-    force_constant: float
-    viscous_damping: float
-
-
-VOICE_COIL_PLANT = NormalizedMassDamper(
-    mass=1.0,
-    force_constant=190.0,
-    viscous_damping=90.0,
-)
-
-
-@dataclass(frozen=True)
-class ActuatorStep:
-    position: float
-    velocity: float
 
 
 @dataclass(frozen=True)
@@ -316,95 +280,32 @@ def step_spindle_motor(
     )
 
 
-def seek_reference(
-    seek_origin: float,
-    target_track: float,
-    seek_elapsed_s: float,
-    seek_duration_s: float,
-) -> tuple[float, float]:
-    """Tier: plausible model.
+def seek_motion(
+    origin: float, target: float, elapsed_s: float, duration_s: float,
+) -> tuple[float, float, float]:
+    """Return track, tracks of full stroke per second, and normalized coil drive.
 
-    Smooth normalized actuator trajectory; no attempt to model exact firmware
-    seek planning or voice-coil current limits.
+    Integrate a trapezoidal velocity profile analytically. A short stroke
+    spends most of its time accelerating and braking. Longer moves coast
+    between the two. The area under velocity is exactly the commanded stroke.
+    Current follows acceleration, so a short, fast correction is still
+    audible. The saturation level and force gains are normalized.
     """
-    if seek_duration_s <= 0.0:
-        return target_track, 0.0
-    progress = clamp(seek_elapsed_s / max(seek_duration_s, EPS), 0.0, 1.0)
-    eased = 0.5 - 0.5 * math.cos(math.pi * progress)
-    desired_pos = seek_origin + (target_track - seek_origin) * eased
-    desired_vel = (
-        (target_track - seek_origin)
-        * 0.5
-        * math.pi
-        * math.sin(math.pi * progress)
-        / max(seek_duration_s, EPS)
-    )
-    return desired_pos, desired_vel
-
-
-def voice_coil_servo_step(
-    *,
-    error: float,
-    velocity_error: float,
-    integrator: float,
-    servo_interval: float,
-    servo_mode: str,
-    queue_depth: int,
-    retry_activity: float,
-    fragmentation_activity: float,
-    directory_activity: float,
-) -> ServoStep:
-    """Tier: plausible model with artistic event-pressure terms.
-
-    PID-like control is mechanical structure. Queue/retry/metadata nudges are
-    sound-design calibration so busy storage activity stays audible.
-    """
-    gains = voice_coil_servo_gains(servo_mode)
-    next_integrator = clamp(
-        integrator + error * servo_interval,
-        -0.08,
-        0.08,
-    )
-    torque_command = (
-        gains.kp * error
-        + gains.kd * velocity_error
-        + gains.ki * next_integrator
-    )
-    torque_command *= 1.0 + 0.03 * max(queue_depth - 1, 0)
-    torque_command += 0.18 * retry_activity
-    torque_command += 0.11 * fragmentation_activity
-    torque_command += 0.07 * directory_activity
-    torque_command = clamp(torque_command, -8.0, 8.0)
-    return ServoStep(integrator=next_integrator, torque_command=torque_command)
-
-
-def voice_coil_servo_gains(servo_mode: str) -> ServoGains:
-    mode_gain = 1.35 if servo_mode == "seek" else 0.84 if servo_mode == "track" else 1.08
-    return ServoGains(
-        kp=18.0 * mode_gain,
-        kd=2.8 * mode_gain,
-        ki=7.5 if servo_mode in {"seek", "settle"} else 2.6,
-    )
-
-
-def step_actuator_mechanics(
-    actuator_pos: float,
-    actuator_vel: float,
-    actuator_torque: float,
-    dt: float,
-    plant: NormalizedMassDamper = VOICE_COIL_PLANT,
-) -> ActuatorStep:
-    """Tier: plausible model.
-
-    Integrates normalized actuator position/velocity with calibrated damping.
-    Values are stable audio units, not SI displacement/current.
-    """
-    actuator_force = plant.force_constant * actuator_torque
-    damping_force = plant.viscous_damping * actuator_vel
-    actuator_accel = (actuator_force - damping_force) / max(plant.mass, EPS)
-    next_vel = actuator_vel + actuator_accel * dt
-    next_pos = clamp(actuator_pos + next_vel * dt, 0.0, 1.0)
-    return ActuatorStep(position=next_pos, velocity=next_vel)
+    if duration_s <= 0.0 or elapsed_s >= duration_s:
+        return target, 0.0, 0.0
+    stroke = target - origin
+    ramp = duration_s * (0.46 - 0.20 * abs(stroke))
+    cruise_speed = stroke / (duration_s - ramp)
+    acceleration = cruise_speed / ramp
+    drive = 5.0 * math.tanh(acceleration / 32000.0)
+    if elapsed_s < ramp:
+        velocity = acceleration * elapsed_s
+        return origin + 0.5 * velocity * elapsed_s, velocity, drive
+    remaining = duration_s - elapsed_s
+    if remaining < ramp:
+        velocity = acceleration * remaining
+        return target - 0.5 * velocity * remaining, velocity, -drive
+    return origin + cruise_speed * (elapsed_s - 0.5 * ramp), cruise_speed, 0.0
 
 
 def step_windage_noise(
@@ -516,6 +417,9 @@ def spindle_rotor_excitation(
     rpm_norm: float,
     startup_active: bool,
     platter_gain: float,
+    running_gain: float = 1.0,
+    bearing: float = 0.0,
+    startup_winding_gain: float = 0.0,
 ) -> float:
     """Tier: physical_model.
 
@@ -533,6 +437,17 @@ def spindle_rotor_excitation(
     ):
         runout_order_gain = rpm_norm ** (0.55 * max(harmonic_index - 1, 0)) if startup_active else 1.0
         excitation += harmonic_weight * runout_order_gain * math.sin(spindle_phase * harmonic_index + float(phase_offset))
+    if startup_active:
+        # As the speed error falls, less winding current is needed. The
+        # sixth and twelfth orders share the rotor phase during the sweep.
+        excitation += startup_winding_gain * max(0.0, 1.0 - rpm_norm) * (
+            math.sin(6 * spindle_phase) + 0.35 * math.sin(12 * spindle_phase)
+        )
+    else:
+        excitation = running_gain * (
+            excitation + 0.045 * math.sin(6 * spindle_phase + 120 * bearing)
+            + 0.026 * math.sin(12 * spindle_phase + 240 * bearing)
+        )
     return excitation * min(max(rpm_norm, 0.0), 1.0) * (
         (0.005 + 0.018 * rpm_norm * rpm_norm)
         if startup_active
@@ -642,7 +557,8 @@ def voice_coil_force_transfer(torque_delta: float, servo_mode: str) -> float:
         reaction_gain = 0.56
     else:
         reaction_gain = 0.30
-    return abs(torque_delta) * reaction_gain
+    # Braking pulls the frame in the opposite direction to launch.
+    return torque_delta * reaction_gain
 
 
 def sequential_boundary_contact_force(
@@ -656,7 +572,7 @@ def sequential_boundary_contact_force(
     Normalized actuator reaction when sequential transfer changes tracks.
     The legacy function name is retained; this is not head/platter contact.
     """
-    return 0.045 * boundary_gain * (0.8 + 0.2 * rpm_norm) * (1.0 + 0.25 * fragmentation_activity)
+    return 0.32 * boundary_gain * (0.8 + 0.2 * rpm_norm) * (1.0 + 0.25 * fragmentation_activity)
 
 
 def sequential_track_interval(rpm: float, transfer_activity: float) -> float:
@@ -700,7 +616,7 @@ def route_sources_to_structure(
     windage: float,
     wedge_force: float,
     contact_force: float,
-    actuator_vel: float,
+    coil_force: float,
     transfer_activity: float,
     directory_activity: float,
     fragmentation_activity: float,
@@ -738,7 +654,8 @@ def route_sources_to_structure(
     else:
         base_force = (
             0.58 * torque_structure
-            + 0.56 * wedge_force
+            + 0.36 * wedge_force
+            + 0.10 * spindle_tone
             + 0.42 * contact_force
             + 0.16 * bearing
         )
@@ -750,7 +667,7 @@ def route_sources_to_structure(
         )
         actuator_force = (
             0.24 * wedge_force
-            + 0.18 * abs(actuator_vel)
+            + coil_force
             + 0.10 * contact_force
             + 0.06 * transfer_activity
             + 0.045 * directory_activity
@@ -836,6 +753,9 @@ def radiate_acoustic_paths(
             + 0.12 * mode_bank.cover_gain * cover_signal
             + 0.22 * mode_bank.actuator_gain * actuator_signal
         )
+    if not startup_active:
+        structure *= mode_bank.running_gain
+        airborne *= mode_bank.running_gain
     return AcousticMix(structure=structure, airborne=airborne, mixed=airborne + structure)
 
 

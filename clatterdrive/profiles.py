@@ -69,6 +69,9 @@ class DriveProfile:
     hardware_prior: str | None = None
     spindle_inertia_scale: float = 1.0
     windage_drag_share_at_nominal: float = 0.04
+    startup_winding_gain: float = 0.0
+    # Relative torque-to-structure coupling. See docs/firmware.md for fits.
+    reaction_gain: float = 40.0
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,7 @@ class AcousticProfile:
     sequential_boundary_gain: float
     final_lowpass_hz: float
     final_highpass_hz: float
+    running_gain: float = 2.8
 
 
 DRIVE_PROFILES: dict[str, DriveProfile] = {
@@ -157,6 +161,8 @@ DRIVE_PROFILES: dict[str, DriveProfile] = {
         windage_gain=1.0,
         bearing_gain=1.0,
         boundary_excitation_gain=1.0,
+        startup_winding_gain=1.2,
+        reaction_gain=14.4,
     ),
     "archive_5900_internal": DriveProfile(
         name="archive_5900_internal",
@@ -208,6 +214,8 @@ DRIVE_PROFILES: dict[str, DriveProfile] = {
         windage_gain=0.82,
         bearing_gain=0.95,
         boundary_excitation_gain=0.78,
+        startup_winding_gain=0.95,
+        reaction_gain=16.0,
     ),
     "enterprise_7200_bare": DriveProfile(
         name="enterprise_7200_bare",
@@ -315,6 +323,7 @@ DRIVE_PROFILES: dict[str, DriveProfile] = {
         windage_gain=1.28,
         bearing_gain=1.12,
         boundary_excitation_gain=1.34,
+        reaction_gain=83.8,
         startup_windage_low_alpha=0.035,
         startup_windage_high_alpha=0.120,
         startup_windage_strength=0.35,
@@ -373,6 +382,7 @@ DRIVE_PROFILES: dict[str, DriveProfile] = {
         bearing_gain=1.02,
         boundary_excitation_gain=1.10,
         active_heads=15,
+        reaction_gain=21.0,
         startup_windage_low_alpha=0.035,
         startup_windage_high_alpha=0.120,
         startup_windage_strength=0.35,
@@ -433,6 +443,7 @@ DRIVE_PROFILES: dict[str, DriveProfile] = {
         windage_gain=0.76,
         bearing_gain=0.92,
         boundary_excitation_gain=0.72,
+        startup_winding_gain=0.75,
     ),
 }
 
@@ -442,6 +453,7 @@ ACOUSTIC_PROFILES: dict[str, AcousticProfile] = {
         name="bare_drive_lab",
         description="Bare drive on soft spacers in a measurement-like setup.",
         output_gain=0.98,
+        running_gain=1.6,
         direct_gain=0.72,
         platter_gain=1.04,
         cover_gain=1.00,

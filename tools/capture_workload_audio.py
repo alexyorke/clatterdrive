@@ -59,12 +59,27 @@ class TimelineStorageEventSink:
     def __init__(self, sinks: Sequence[StorageEventSink]) -> None:
         self.sinks = tuple(sinks)
         self.current_time_s = 0.0
+        self.command_start_s = 0.0
+
+    def now(self) -> float:
+        return self.current_time_s
 
     def publish_event(self, event: StorageEvent) -> None:
-        staged = replace(event, emitted_at=self.current_time_s)
+        if event.command_offset_ms == 0:
+            self.command_start_s = self.current_time_s
+        staged = replace(event, emitted_at=self.command_start_s + event.command_offset_ms * 0.001)
         for sink in self.sinks:
             sink.publish_event(staged)
-        self.current_time_s += self._spacing_s(event)
+        # Only add listening pauses between host commands. Keep every
+        # surface change and retry at the calculated offset in that command.
+        occupied = max(
+            (event.transfer_delay_ms + event.transfer_ms) / 1000.0,
+            (event.motion_duration_ms + event.settle_duration_ms) / 1000.0,
+        )
+        self.current_time_s = max(
+            self.current_time_s, staged.emitted_at + occupied,
+            self.command_start_s + self._spacing_s(event),
+        )
 
     def _spacing_s(self, event: StorageEvent) -> float:
         transfer_s = max(0.0, event.transfer_ms / 1000.0)
@@ -121,25 +136,25 @@ SCENARIOS: tuple[tuple[str, str, str, Workload], ...] = (
     (
         "large-sequential-write",
         "Large Sequential Write",
-        "One contiguous multi-megabyte file: a short metadata preamble followed by smoother writeback.",
+        "One large file starts with a few metadata updates, then settles into sequential writing.",
         _large_sequential_write,
     ),
     (
         "small-file-metadata-storm",
         "Small File Metadata Storm",
-        "Many tiny creates in one directory: dense journal, dentry, inode, and bitmap burstlets.",
+        "Creating 96 small files in one folder triggers short seeks between the journal and directory records.",
         _small_file_metadata_storm,
     ),
     (
         "fragmented-rewrite-churn",
         "Fragmented Rewrite Churn",
-        "Delete holes, rewrite, and read back: seeks become more irregular as extent count rises.",
+        "Deleting alternate files leaves gaps. A later write uses those gaps, splitting the file across extents.",
         _fragmented_rewrite_churn,
     ),
     (
         "sync-heavy-flushes",
         "Sync Heavy Flushes",
-        "Small forced writes and metadata updates: tighter flush hits and repeated journal commits.",
+        "Each small write waits for a flush, followed by an update to the modification time.",
         _sync_heavy_flushes,
     ),
 )
@@ -201,7 +216,10 @@ def capture_scenario(
     )
     recorder = StorageEventRecorder(max_events=50000)
     timeline = TimelineStorageEventSink([audio, recorder])
-    vhdd = VirtualHDD(str(scenario_runtime / "backing"), latency_scale=0.0, event_sink=timeline)
+    vhdd = VirtualHDD(
+        str(scenario_runtime / "backing"), latency_scale=0.0, event_sink=timeline,
+        deps=RuntimeDeps(clock=timeline),
+    )
     try:
         workload(vhdd)
         vhdd.sync_all()
@@ -239,7 +257,7 @@ def capture_scenario(
         "peak_cap": WORKLOAD_PEAK_CAP,
         "audio_lag": lag,
     }
-    metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8", newline="\n")
     return ScenarioResult(
         name=name,
         title=title,
@@ -271,7 +289,7 @@ def write_listening_page(results: Sequence[ScenarioResult], output_dir: Path) ->
         <audio controls preload="metadata" src="{html.escape(result.wav_path.name)}"></audio>
         <dl>
           <div><dt>Physical events</dt><dd>{result.event_count}</dd></div>
-          <div><dt>Audio burstlets</dt><dd>{result.expanded_event_count}</dd></div>
+          <div><dt>Audio commands</dt><dd>{result.expanded_event_count}</dd></div>
           <div><dt>Metadata events</dt><dd>{result.metadata_event_count}</dd></div>
           <div><dt>Max fragmentation</dt><dd>{result.max_fragmentation_score}</dd></div>
           <div><dt>RMS</dt><dd>{result.rms:.4f}</dd></div>
@@ -305,10 +323,10 @@ def write_listening_page(results: Sequence[ScenarioResult], output_dir: Path) ->
 <body>
   <main>
     <h1>ClatterDrive Workload Audio Samples</h1>
-    <p class="intro">Captured from simulated file workloads. Physical storage events are expanded into proportional audio burstlets at render time. The reference player keeps the original metadata storm nearby for comparison.</p>
+    <p class="intro">Each physical storage event drives one audio command. These demos space the commands out for listening. Download the event trace to see the seek distances and transfer times.</p>
       <section class="scenario">
-        <h2>Original Metadata Storm Reference</h2>
-        <p>The checked-in default storm motif that the workload captures are tuned around.</p>
+        <h2>Scripted metadata storm</h2>
+        <p>Compare these scripted seeks on a bare drive with the file operations on a case-mounted drive below.</p>
         <audio controls preload="metadata" src="../metadata-storm.wav"></audio>
       </section>
 {''.join(rows)}
@@ -317,7 +335,7 @@ def write_listening_page(results: Sequence[ScenarioResult], output_dir: Path) ->
 </html>
 """
     output_path = output_dir / "index.html"
-    output_path.write_text(page, encoding="utf-8")
+    output_path.write_text(page, encoding="utf-8", newline="\n")
     return output_path
 
 

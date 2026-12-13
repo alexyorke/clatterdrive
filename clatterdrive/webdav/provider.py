@@ -1,9 +1,11 @@
 import os
 import shutil
 import sys
+import tempfile
 import threading
 from collections.abc import Iterable
 from typing import Any
+from urllib.parse import quote
 
 from wsgidav import util
 from wsgidav.dav_error import DAVError, HTTP_FORBIDDEN
@@ -54,29 +56,34 @@ def _copy_directory_contents(source_dir: str, dest_dir: str) -> None:
             if os.path.isdir(path):
                 with os.scandir(path) as entries:
                     pending.extend(entry.path for entry in entries)
-    _copy_directory_contents_unchecked(source_dir, dest_dir)
+    # Build a complete replacement before displacing any existing tree. This
+    # also handles a file becoming a directory (or the reverse) at any depth.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dest_dir)) as staging:
+        replacement = os.path.join(staging, "copy")
+        shutil.copytree(source_dir, replacement)
+        _replace_backing_path(replacement, dest_dir)
 
 
-def _copy_directory_contents_unchecked(source_dir: str, dest_dir: str) -> None:
-    os.makedirs(dest_dir, exist_ok=True)
-    source_names = {entry.name for entry in os.scandir(source_dir)}
-    for name in list(os.listdir(dest_dir)):
-        if name in source_names:
-            continue
-        stale_path = os.path.join(dest_dir, name)
-        if os.path.isdir(stale_path):
-            shutil.rmtree(stale_path)
-        else:
-            os.remove(stale_path)
-
-    for entry in os.scandir(source_dir):
-        src_path = entry.path
-        dest_path = os.path.join(dest_dir, entry.name)
-        if entry.is_dir():
-            _copy_directory_contents_unchecked(src_path, dest_path)
-        elif entry.is_file():
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            shutil.copy2(src_path, dest_path)
+def _replace_backing_path(source: str, destination: str) -> None:
+    if not os.path.exists(destination) or (os.path.isfile(source) and os.path.isfile(destination)):
+        os.replace(source, destination)
+        return
+    # shutil.move would nest the source under an existing destination.
+    # Use sibling renames, restoring the old destination if the second fails.
+    # Keep the backup if restoration itself fails.
+    staging = tempfile.mkdtemp(dir=os.path.dirname(destination))
+    displaced = os.path.join(staging, "previous")
+    try:
+        os.replace(destination, displaced)
+        try:
+            os.replace(source, destination)
+        except OSError:
+            os.replace(displaced, destination)
+            raise
+    finally:
+        if not os.path.exists(displaced):
+            os.rmdir(staging)
+    shutil.rmtree(staging)
 
 
 class _InMemoryPropertyManager:
@@ -128,17 +135,34 @@ class _InMemoryPropertyManager:
                 self._properties.pop(norm_url, None)
         return True
 
+    def _remove_locked(self, url: str, recursive: bool) -> None:
+        self._properties.pop(url, None)
+        if recursive:
+            prefix = url.rstrip("/") + "/"
+            for path in list(self._properties):
+                if path.startswith(prefix):
+                    del self._properties[path]
+
     def remove_properties(self, norm_url: str, environ: dict[str, Any] | None = None) -> None:
         del environ
         with self._lock:
-            self._properties.pop(norm_url, None)
+            self._remove_locked(norm_url, norm_url.endswith("/"))
+
+    def _transfer(self, src: str, dest: str, *, recursive: bool, move: bool) -> None:
+        prefix = src.rstrip("/") + "/"
+        with self._lock:
+            incoming = {
+                dest + path[len(src):]: props.copy()
+                for path, props in self._properties.items()
+                if path == src or (recursive and path.startswith(prefix))
+            }
+            if move:
+                self._remove_locked(src, recursive)
+            self._remove_locked(dest, recursive)
+            self._properties.update(incoming)
 
     def copy_properties(self, src_url: str, dest_url: str, environ: dict[str, Any] | None = None) -> None:
-        del environ
-        with self._lock:
-            properties = dict(self._properties.get(src_url, {}))
-            if properties:
-                self._properties[dest_url] = properties
+        self._transfer(src_url, dest_url, recursive=False, move=False)
 
     def move_properties(
         self,
@@ -147,38 +171,59 @@ class _InMemoryPropertyManager:
         with_children: bool,
         environ: dict[str, Any] | None = None,
     ) -> None:
-        del environ
-        with self._lock:
-            if with_children:
-                renamed = {
-                    path: props
-                    for path, props in self._properties.items()
-                    if path == src_url or path.startswith(f"{src_url}/")
-                }
-                for path in renamed:
-                    self._properties.pop(path, None)
-                for path, props in renamed.items():
-                    self._properties[dest_url + path[len(src_url) :]] = props
-            elif src_url in self._properties:
-                self._properties[dest_url] = self._properties.pop(src_url)
+        self._transfer(src_url, dest_url, recursive=with_children, move=True)
 
     def copy_tree_properties(self, src_url: str, dest_url: str) -> None:
-        with self._lock:
-            copied = {
-                dest_url + path[len(src_url) :]: dict(props)
-                for path, props in self._properties.items()
-                if path == src_url or path.startswith(f"{src_url}/")
-            }
-            self._properties.update(copied)
+        self._transfer(src_url, dest_url, recursive=True, move=False)
 
 
 class _LatencyResourceMixin:
     _vhdd: VirtualHDD
     path: str
+    provider: Any
+    environ: dict[str, Any]
+    is_collection: bool
 
     @property
     def vhdd(self) -> VirtualHDD:
         return self._vhdd
+
+    def _destination_url(self, dest_path: str) -> str:
+        # Match DAVResource.get_ref_url(), including the collection slash.
+        return quote(self.provider.share_path + dest_path + ("/" if self.is_collection else ""))
+
+    def _remove_displaced(self, dest_path: str) -> None:
+        previous = self.vhdd._resolve_existing_path(dest_path)
+        if previous in self.vhdd.fs.directories:
+            self.vhdd.delete_directory(previous)
+            suffix = "/"
+        elif previous in self.vhdd.fs.files:
+            self.vhdd.delete_path(previous, reconcile_backing=False)
+            suffix = ""
+        else:
+            return
+        if self.provider.prop_manager:
+            self.provider.prop_manager.remove_properties(quote(self.provider.share_path + previous + suffix), self.environ)
+
+    def handle_move(self, dest_path: str) -> bool:
+        dest_path = self.vhdd.fs._normalize_path(dest_path)
+        _validate_directory_destination(self, dest_path)
+        self.vhdd.ensure_tree_known(self.path)
+        self.vhdd.ensure_tree_known(self.vhdd.fs._parent_dir(dest_path))
+        dest_file_path = _resource_backing_path(self, dest_path)
+        if _is_case_only_alias(self.path, dest_path):
+            os.rename(_resource_file_path(self), dest_file_path)
+        else:
+            _replace_backing_path(_resource_file_path(self), dest_file_path)
+            self._remove_displaced(dest_path)
+        _log_op("MOVE", f"{self.path} -> {dest_path}", self.vhdd.rename_path(self.path, dest_path))
+        resource_super: Any = super()
+        if self.provider.prop_manager:
+            self.provider.prop_manager.move_properties(
+                resource_super.get_ref_url(), self._destination_url(dest_path), self.is_collection, self.environ,
+            )
+        resource_super.remove_all_locks(recursive=self.is_collection)
+        return True
 
     def prevent_locking(self) -> bool:
         return False
@@ -239,26 +284,12 @@ class LatencyFileResource(_LatencyResourceMixin, FileResource):
     def delete(self) -> None:
         self.vhdd.ensure_tree_known(self.path)
         super().delete()
-        _log_op("DELETE", self.path, self.vhdd.delete_path(self.path))
-
-    def handle_move(self, dest_path: str) -> bool:
-        dest_path = self.vhdd.fs._normalize_path(dest_path)
-        _validate_directory_destination(self, dest_path)
-        self.vhdd.ensure_tree_known(self.path)
-        self.vhdd.ensure_tree_known(self.vhdd.fs._parent_dir(dest_path))
-        dest_file_path = _resource_backing_path(self, dest_path)
-        os.makedirs(os.path.dirname(dest_file_path), exist_ok=True)
-        if _is_case_only_alias(self.path, dest_path):
-            os.rename(_resource_file_path(self), dest_file_path)
-        else:
-            if dest_path in self.vhdd.fs.files:
-                self.vhdd.delete_path(dest_path)
-            os.replace(_resource_file_path(self), dest_file_path)
-        _log_op("MOVE", f"{self.path} -> {dest_path}", self.vhdd.rename_path(self.path, dest_path))
-        return True
+        _log_op("DELETE", self.path, self.vhdd.delete_path(self.path, reconcile_backing=False))
 
     def handle_copy(self, dest_path: str, *, depth_infinity: bool) -> bool:
         dest_path = self.vhdd.fs._normalize_path(dest_path)
+        # Validate before handing overwrite cleanup back to WsgiDAV.
+        _validate_directory_destination(self, dest_path)
         if not _is_case_only_alias(self.path, dest_path):
             return False
         _log_op("COPY", f"{self.path} -> {dest_path}", self.vhdd.copy_file(self.path, dest_path))
@@ -318,23 +349,6 @@ class LatencyFolderResource(_LatencyResourceMixin, FolderResource):
         super().delete()
         _log_op("DELETE", self.path, self.vhdd.delete_directory(self.path))
 
-    def handle_move(self, dest_path: str) -> bool:
-        dest_path = self.vhdd.fs._normalize_path(dest_path)
-        self.vhdd.ensure_tree_known(self.path)
-        _validate_directory_destination(self, dest_path)
-        self.vhdd.ensure_tree_known(self.vhdd.fs._parent_dir(dest_path))
-        dest_file_path = _resource_backing_path(self, dest_path)
-        if _is_case_only_alias(self.path, dest_path):
-            os.rename(_resource_file_path(self), dest_file_path)
-        else:
-            if dest_path in self.vhdd.fs.directories:
-                self.vhdd.delete_directory(dest_path)
-            elif dest_path in self.vhdd.fs.files:
-                self.vhdd.delete_path(dest_path)
-            shutil.move(_resource_file_path(self), dest_file_path)
-        _log_op("MOVE", f"{self.path} -> {dest_path}", self.vhdd.rename_path(self.path, dest_path))
-        return True
-
     def handle_copy(self, dest_path: str, *, depth_infinity: bool) -> bool:
         dest_path = self.vhdd.fs._normalize_path(dest_path)
         _validate_directory_destination(self, dest_path)
@@ -347,9 +361,11 @@ class LatencyFolderResource(_LatencyResourceMixin, FolderResource):
         source_file_path = _resource_file_path(self)
         dest_file_path = _resource_backing_path(self, dest_path)
         _copy_directory_contents(source_file_path, dest_file_path)
-        if isinstance(getattr(self.provider, "prop_manager", None), _InMemoryPropertyManager):
-            self.provider.prop_manager.copy_tree_properties(self.get_ref_url(), dest_path)
-        _log_op("COPY", f"{self.path} -> {dest_path}", self.vhdd.copy_directory_tree(self.path, dest_path))
+        self._remove_displaced(dest_path)
+        if isinstance(self.provider.prop_manager, _InMemoryPropertyManager):
+            self.provider.prop_manager.copy_tree_properties(self.get_ref_url(), self._destination_url(dest_path))
+        stats = self.vhdd.copy_directory_tree(self.path, dest_path, reconcile_destination=False)
+        _log_op("COPY", f"{self.path} -> {dest_path}", stats)
         return True
 
     def move_recursive(self, dest_path: str) -> None:

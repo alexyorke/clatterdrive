@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from ..servo import ServoTrace, run_servo
 from ..storage_events import StorageEvent
 
 
@@ -38,6 +39,9 @@ class AudioCommand:
     target_track: float | None
     transfer_delay_s: float
     track_phase: float
+    sampled_rpm: float | None = None
+    servo_trace: ServoTrace | None = None
+    media_pass: bool = False
 
 
 ScheduledCommand = tuple[AudioCommand, int]
@@ -185,7 +189,7 @@ def command_from_event(event: StorageEvent) -> AudioCommand:
         is_flush=bool(event.is_flush),
         is_sequential=bool(event.is_sequential),
         maintenance=op_kind in {"background", "metadata"},
-        retry=op_kind in {"retry", "recovery"},
+        retry=bool(event.retry_pass) or op_kind in {"retry", "recovery"},
         size_bytes=max(0, int(event.size_bytes)),
         block_count=max(0, int(event.block_count)),
         extent_count=max(0, int(event.extent_count)),
@@ -195,4 +199,10 @@ def command_from_event(event: StorageEvent) -> AudioCommand:
         target_track=event.target_track,
         transfer_delay_s=max(0.0, event.transfer_delay_ms / 1000.0),
         track_phase=event.track_phase % 1.0,
+        sampled_rpm=max(event.rpm, 0.0) if event.rpm_sampled else None,
+        media_pass=event.media_lba is not None,
+        servo_trace=run_servo(
+            event.track_delta, event.motion_duration_ms, event.servo_min_settle_ms,
+            event.servo_rpm or target_rpm, event.writing, event.head_trim,
+        ) if event.servo_rpm or (event.media_lba is not None and (event.track_delta or event.head_trim)) else None,
     )

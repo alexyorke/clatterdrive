@@ -52,6 +52,25 @@ class StorageEvent:
     structure_borne_gain: float = 0.0
     servo_activity: float = 0.0
 
+    # Power-transition traces carry measured model RPM as well as the setpoint.
+    rpm_sampled: bool = False
+
+    # Reproducible controller inputs and measurements for one media pass.
+    media_lba: int | None = None
+    command_blocks: int = 0
+    command_offset_ms: float = 0.0
+    servo_rpm: float | None = None
+    surface: int = 0
+    writing: bool = False
+    servo_min_settle_ms: float = 0.0
+    head_trim: int = 0
+    retry_pass: int = 0
+    rotation_ms: float = 0.0
+    media_phase: float = 0.0
+    coil_loss_j: float = 0.0
+    peak_current_a: float = 0.0
+    position_error_nm: float = 0.0
+
 
 def storage_event_to_dict(event: StorageEvent) -> dict[str, float | int | bool | str | None]:
     return asdict(event)

@@ -565,7 +565,9 @@ def test_many_small_writes_emit_more_metadata_events_than_one_large_write(
     small_metadata_events = [event for event in small_sink.events if event.op_kind in {"journal", "metadata"}]
 
     assert len(small_metadata_events) > len(large_metadata_events)
-    assert max(event.block_count for event in large_sink.events) >= 16
+    # One large command may straddle a track boundary.
+    assert max(event.command_blocks for event in large_sink.events) >= 16
+    assert sum(event.block_count for event in large_sink.events if event.command_blocks >= 16) >= 16
 
 
 def test_random_operation_invariants_hold_under_mixed_workload(isolated_backing_dir: Path) -> None:
