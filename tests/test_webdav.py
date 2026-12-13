@@ -135,6 +135,21 @@ def test_webdav_workload_shape_reaches_audio_event_trace(tmp_path: Path) -> None
             status, _, _ = _request(base_url, "PUT", "/shape/large.bin", b"L" * (128 * 1024))
             assert status in (200, 201, 204)
 
+            # The server can batch the upload into several commands, each of
+            # which can cross a track. Check every block before other uploads
+            # can contribute unrelated writeback events to the trace.
+            provider.vhdd.sync_all()
+            extents = provider.vhdd.fs.files["/shape/large.bin"].extents
+            expected = sorted(block for _, start, count in extents for block in range(start, start + count))
+            recorded: list[int] = []
+            for event in recorder.snapshot():
+                if event.writing and event.op_kind in {"data", "writeback"}:
+                    assert event.media_lba is not None
+                    assert event.transfer_ms > 0
+                    recorded.extend(range(event.media_lba, event.media_lba + event.block_count))
+            assert len(expected) == 32
+            assert sorted(recorded) == expected
+
             status, _, _ = _request(base_url, "MKCOL", "/shape/small")
             assert status == 201
             for index in range(16):
@@ -174,7 +189,6 @@ def test_webdav_workload_shape_reaches_audio_event_trace(tmp_path: Path) -> None
     events = recorder.snapshot()
     metadata_events = [event for event in events if event.op_kind in {"journal", "metadata"}]
     assert len(metadata_events) >= 16
-    assert max(event.block_count for event in events) >= 16
     assert max(event.transfer_ms for event in events) > 0.0
     assert max(event.directory_entry_count for event in events) >= 96
     assert max(event.fragmentation_score for event in events) > 1
