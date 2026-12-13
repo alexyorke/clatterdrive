@@ -116,7 +116,9 @@ def test_capture_workload_audio_writes_listening_page_and_samples(tmp_path: Path
     assert all(result.rms <= capture_workload_audio.WORKLOAD_RMS_CAP + 0.005 for result in results)
     assert all(result.peak <= capture_workload_audio.WORKLOAD_PEAK_CAP + 0.005 for result in results)
     listening_page = (output_dir / "index.html").read_text(encoding="utf-8")
-    assert "../metadata-storm.wav" in listening_page
+    assert 'src="metadata-storm.wav"' in listening_page
+    assert (output_dir / "metadata-storm.wav").is_file()
+    assert "What moved the arm?" in listening_page
     assert "small-file-metadata-storm.wav" in listening_page
 
 def test_smoke_main_boot_random_port_with_audio_disabled() -> None:

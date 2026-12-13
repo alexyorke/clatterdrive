@@ -1,92 +1,60 @@
-# macOS VM and Runner Plan
+[Documentation](README.md) / [Development](development.md) / macOS testing
 
-Use GitHub-hosted macOS runners first for CI. For local VM testing, use Apple hardware. This repo now supports an Apple Silicon Tart path that mounts the working tree into a macOS VM and runs the same macOS scripts used by CI.
+# Test the macOS launcher
 
-Do not try to create a local macOS VM on a Windows or Linux host. Apple's current macOS license terms are for Apple-branded systems and permit additional macOS virtual instances on Apple-branded computers you own or control for development/testing. That makes Hackintosh-style local VM setup the wrong path for this repo.
+Choose the environment for the question you need to answer.
 
-## Supported Paths
+| Goal | Environment |
+| --- | --- |
+| Check both CPU families or build from another OS | [macOS App CI](https://github.com/alexyorke/clatterdrive/actions/workflows/ci-macos.yml) |
+| Reproduce packaging and WebDAV tests from a clean Mac | Local Apple silicon Mac with Tart |
+| Inspect the SwiftUI window, Finder and audio device selection | A Mac desktop or an interactive macOS guest |
 
-- Primary: GitHub-hosted macOS runners.
-  - `macos-latest` for Apple Silicon arm64.
-  - `macos-15-intel` for Intel x64.
-  - CI runs the same `scripts/*-macos.sh` scripts used locally.
-- Optional local Apple-hardware VM: UTM.
-  - Use on Apple Silicon macOS 12+ for manual GUI validation.
-  - Use UTM's macOS virtualization flow and Apple-provided restore image handling.
-- Local automatable Apple-hardware VM: Tart.
-  - Use on Apple Silicon macOS 13+ for CI-style VM images.
-  - Best local choice for repeatable ClatterDrive build/package/E2E checks.
-- Optional cloud fallback: AWS EC2 Mac Dedicated Host or another Mac cloud provider.
-  - Use only if GitHub-hosted macOS runners are insufficient.
-  - EC2 Mac requires a Dedicated Host and has a minimum allocation period, so it is not the default.
+## Hosted checks
 
-## Local Tart Runbook
+Run **macOS App CI** from Actions on the branch you want to test, or inspect its pull request runs. The [workflow](../.github/workflows/ci-macos.yml) selects `macos-latest` for arm64 and `macos-15-intel` for x64. Each job checks Python and Swift, runs WebDAV transfers with the built-in client and repeats them with the packaged disk image. The workflow publishes architecture-specific build artifacts. A CI artifact may lack a Developer ID signature or notarization.
 
-On an Apple Silicon Mac with enough disk space for a macOS VM image:
+## Repeat the checks in Tart
 
-```bash
+Use an Apple silicon Mac with Homebrew, free space for a macOS VM and an isolated test environment. Review [the helper](../scripts/test-macos-tart.sh) before running. It can install Tart and sshpass, download a VM image, share your working directory with the guest and install uv inside it.
+
+```sh
 bash scripts/test-macos-tart.sh
 ```
 
-Defaults:
+| Setting | Default |
+| --- | --- |
+| `CLATTERDRIVE_TART_IMAGE` | `ghcr.io/cirruslabs/macos-runner:tahoe` |
+| `CLATTERDRIVE_TART_VM` | `clatterdrive-macos-runner` |
+| `CLATTERDRIVE_TART_USER` and `CLATTERDRIVE_TART_PASSWORD` | The image’s test credentials, both `admin` |
+| Shared checkout | `/Volumes/My Shared Files/clatterdrive` |
+| Host log | `.runtime/tart/clatterdrive-macos-runner.log` |
 
-- VM image: `ghcr.io/cirruslabs/macos-runner:tahoe`
-- VM name: `clatterdrive-macos-runner`
-- VM credentials: `admin` / `admin`
-- Host repo mount: `/Volumes/My Shared Files/clatterdrive`
+The script reuses a VM with the same name. Choose another name when switching images. The helper assumes a disposable test guest and disables SSH host verification. Keep the guest isolated and the shared checkout free of secrets.
 
-Override defaults when needed:
-
-```bash
+```sh
 CLATTERDRIVE_TART_IMAGE=ghcr.io/cirruslabs/macos-tahoe-xcode:latest \
 CLATTERDRIVE_TART_VM=clatterdrive-tahoe-xcode \
 bash scripts/test-macos-tart.sh
 ```
 
-The script installs `tart` and `sshpass` with Homebrew if missing, clones the VM image if needed, starts the VM with the repo mounted, SSHes into the guest, installs `uv` if needed, then runs:
+The guest runs `scripts/test-macos.sh` and both `scripts/test-macos-e2e.sh` commands from the [desktop build guide](development.md#macos). If it cannot connect, check the host log and whether the shared checkout appears in the guest. Stop the VM with `tart stop clatterdrive-macos-runner`, substituting the chosen VM name.
 
-```bash
-bash scripts/test-macos.sh
-bash scripts/test-macos-e2e.sh --include-mount
-bash scripts/test-macos-e2e.sh --packaged --from-dmg --include-mount
-```
+## Inspect the desktop
 
-Stop the VM when done:
+On a Mac, or in a [UTM macOS guest](https://docs.getutm.app/guest-support/macos/) on Apple hardware, use a checkout named `clatterdrive`. For a UTM shared directory containing the checkout, mount it in the guest if necessary.
 
-```bash
-tart stop clatterdrive-macos-runner
-```
-
-## Manual UTM Runbook
-
-Use this for interactive GUI checks of the SwiftUI launcher:
-
-1. Install UTM on an Apple Silicon Mac.
-2. Create a VM with `Virtualization -> macOS 12+`.
-3. Let UTM download the compatible macOS IPSW, or provide an Apple restore image.
-4. Enable a shared directory for this repo.
-5. In the guest, mount the shared directory if needed:
-
-```bash
-mkdir -p ~/workspace
-mount_virtiofs share ~/workspace
-cd ~/workspace/fake_hdd_fuse
+```sh
+mkdir -p "$HOME/workspace"
+mount_virtiofs share "$HOME/workspace"
+cd "$HOME/workspace/clatterdrive"
 bash scripts/test-macos.sh
 bash scripts/package-macos.sh
 open .runtime/package/macos-arm64/ClatterDrive.app
 ```
 
-## What Docker Can and Cannot Cover
-
-Linux Docker is still useful for backend-only WebDAV/audio smoke tests. It cannot validate a macOS `.app`, Finder/WebDAV integration, Gatekeeper behavior, Developer ID signing, notarization, stapling, or native SwiftUI behavior.
-
-Windows virtualization cannot legally or accurately replace macOS testing for this app.
+Choose an empty folder with a space in its name. Start the backend, copy the mount command, write and read a file, then unmount and stop. Check the logs for errors and confirm that a second start can reuse the same port. Check audible playback on the intended device. A guest may route sound differently from a physical Mac.
 
 ## References
 
-- [Apple macOS Tahoe Software License Agreement](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf)
-- [Apple Virtualization framework: running macOS in a VM on Apple Silicon](https://developer.apple.com/documentation/virtualization/running-macos-in-a-virtual-machine-on-apple-silicon)
-- [GitHub-hosted macOS runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
-- [UTM macOS guest docs](https://docs.getutm.app/guest-support/macos/)
-- [Tart](https://github.com/cirruslabs/tart)
-- [AWS EC2 Mac instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-mac-instances.html)
+[Apple Virtualization framework](https://developer.apple.com/documentation/virtualization/running-macos-in-a-virtual-machine-on-apple-silicon) · [Apple license terms](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf) · [Hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) · [Tart](https://github.com/cirruslabs/tart) · [EC2 Mac hosts](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-mac-instances.html)

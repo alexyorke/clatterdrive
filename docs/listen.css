@@ -1,0 +1,72 @@
+.hero {display:grid; grid-template-columns:46% 54%; align-items:center; padding:38px 0 32px}
+.hero figure {position:relative}
+.hero figure::before {content:""; position:absolute; inset:-5% -4%; background:radial-gradient(#b7b9b3 1px,transparent 1px) 0 0/16px 16px; mask-image:radial-gradient(ellipse,#000 50%,transparent 75%)}
+.hero img {width:100%; height:auto; display:block; position:relative}
+.hero h1 {font-size:clamp(54px,6.55vw,88px); line-height:.98; letter-spacing:-.068em}
+.hero h1 span {color:var(--hot)}
+.hero p {max-width:460px}
+.hero .btn {min-height:49px; padding-inline:21px; font-size:16px}
+.pause,.playing .play,.transport-bar[hidden] {display:none}
+.playing .pause {display:block}
+.transport-bar {display:grid; grid-template-columns:auto 230px 1fr auto auto; align-items:center; gap:20px}
+#toggle,.circle,.track a,.options>* {display:grid; place-items:center}
+#toggle {background:var(--hot); width:62px; height:62px; border-radius:50%; color:var(--ink)}
+#toggle:hover {background:#ff8058}
+#toggle svg {width:27px; height:27px}
+.deck h2 {font-size:25px; margin-top:4px; letter-spacing:-.035em}
+.deck small {font-size:11px; color:#ccd1cf}
+.wave {position:relative; height:74px}
+.wave canvas,.wave input {position:absolute; width:100%; height:100%; inset:0; margin:0}
+.wave input {opacity:0; cursor:crosshair}
+.wave:focus-within {outline:2px solid var(--mint); outline-offset:3px}
+#clock {font-size:13px; width:15ch; text-align:right; white-space:nowrap}
+.options {display:flex; border-left:1px solid #515656; padding-left:12px}
+.options>* {width:42px; height:42px; color:#d8dedc}
+.options>*:hover,.options [aria-pressed=true] {color:#ff9063}
+.library {margin-top:42px}
+.library h2 {font-size:32px}
+.library small,.desc,.num {color:var(--muted)}
+ol {list-style:none; margin:21px 0; padding:0; border-bottom:1px solid var(--line)}
+.track {display:flex; align-items:center; border-top:1px solid var(--line)}
+.track:hover {background:#efeee8}
+.track button {text-align:left; display:grid; grid-template-columns:25px 37px minmax(180px,1fr) 3fr 70px; align-items:center; gap:18px; flex:1; padding:18px 0}
+.circle {border-radius:50%; width:37px; height:37px; border:1px solid #b7b9b5}
+.circle svg {width:16px; height:16px}
+.track button[aria-pressed=true] .circle,.track button:hover .circle {background:var(--hot); border-color:var(--hot)}
+.track strong {font-size:18px; letter-spacing:-.035em}
+.desc {font-size:15px; line-height:1.4}
+.num {font-size:14px}
+.num:last-child {text-align:right}
+.track a {width:44px; height:44px; margin-left:25px}
+@media(max-width:1030px){
+  .transport-bar {grid-template-columns:auto 1fr auto auto; gap:10px 16px}
+  .wave {grid-row:2; grid-column:1/-1; height:54px}
+  .track button {gap:11px}
+  .track a {margin-left:6px}
+}
+@media(max-width:760px){
+  .hero {grid-template-columns:1fr; padding:28px 0 18px; gap:14px}
+  .hero figure {width:min(100%,420px); margin:auto}
+  .hero h1 {font-size:clamp(46px,11.5vw,68px)}
+  .hero p {max-width:520px}
+  .hero .btn {min-height:44px; padding-inline:15px; font-size:14px}
+  .track button {grid-template-columns:37px 1fr auto; gap:3px 12px}
+  .num:first-child {display:none}
+  .desc {grid-column:2/4; font-size:14px}
+  .num:last-child {grid-column:3; grid-row:1; font-size:12px}
+  .track strong {font-size:16px}
+  .library {margin-top:32px}
+  .library h2 {font-size:25px}
+}
+@media(max-width:610px){
+  .transport-bar {grid-template-columns:auto 1fr auto; gap:10px}
+  .deck h2 {font-size:20px}
+  #toggle {height:46px; width:46px}
+  .options {border:0; padding:0; margin-right:-9px}
+  .options>* {width:36px}
+  #clock {grid-row:3; grid-column:1/-1; width:auto; text-align:center}
+  .deck small {font-size:10px}
+  .wave {height:47px}
+  .library .row {gap:5px}
+  .library small {font-size:10px}
+}

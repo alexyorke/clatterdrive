@@ -1,50 +1,29 @@
-# Mechanics and reliability review, 2026-09-19
+[Documentation](README.md) / Engineering history / September 19, 2026
 
-This pass corrects specific model assumptions and completion semantics. It does
-not establish measured acoustic accuracy for an individual drive.
+# Head movement and write completion
 
-## Physical evidence and implementation
+This review asked two questions. What should cause a click? When can a caller assume that a write has finished? The answers below describe the September changes. The [current firmware guide](firmware.md) covers later work on individual media passes, head switches and servo current.
 
-- Seagate describes spindle whir, soft clicks during head movement, harder
-  parking clicks, and amplification by the mounting surface. These support
-  separate spindle, actuator, parking, and chassis paths already in the model.
-  [Seagate sound guide](https://www.seagate.com/support/kb/identifying-hard-drive-sounds-and-determining-what-they-mean/)
-- Healthy heads fly above the platter. Repeated reads, writes, and metadata
-  operations no longer inject a head/media contact impulse. The load impulse
-  represents ramp/suspension release; parking still excites the stop. Workload
-  effects on servo reaction are normalized approximations, not measured forces.
-  [Virginia Tech disk-drive explanation](https://opendsa-server.cs.vt.edu/ODSA/Books/fu/comp502/fall-2020/Franklin_Fall_2020/html/Diskdrive.html)
-- Sequential track-change spacing now uses `60 / RPM / transfer_duty` seconds.
-  At full duty, 7200 RPM gives 8.333 ms and 5400 RPM gives 11.111 ms. This is
-  an inference from one track passing under a head per revolution. It does not
-  reproduce vendor head-switch skew, track skew, partial tracks, or firmware
-  prefetch. The old fixed cadence could not distinguish spindle speeds.
+## Which sounds belong in healthy I/O?
 
-## Completion and persistence
+[Seagate’s listening guide](https://www.seagate.com/support/kb/identifying-hard-drive-sounds-and-determining-what-they-mean/) describes a steady whir, light seek clicks, a harder parking click and amplification by the surface under the drive. Those observations support separate spindle, actuator, parking and chassis contributions.
 
-- The synchronous raw block adapter serializes simulation and backing-store
-  completion together. Flush, reads, discard, and close cannot overtake an
-  active backing write. This sacrifices adapter concurrency until store updates
-  can execute inside scheduler dispatch callbacks. WebDAV NCQ is unchanged.
-- Short backing reads fail explicitly. Close flushes the store and rejects
-  subsequent I/O; a failed close flush can be retried.
-- Sidecar saves use unique temporary siblings, flush Python buffers, call
-  `os.fsync`, then replace the destination. Write/flush/replace failures clean
-  up the temporary file and propagate to the caller. A failed pre-replacement
-  flush leaves the previous sidecar intact and the simulator dirty for retry.
-  [Python fsync documentation](https://docs.python.org/3/library/os.html#os.fsync)
-- Atomic replacement and flushing the temporary file do not make allocation
-  state and host file contents one crash-consistent transaction. Directory
-  entry durability after a power loss is still platform/filesystem dependent.
-  Multiple simulator processes sharing one volume are not coordinated.
-  [Microsoft file caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching)
+Healthy heads [fly above the platter](https://opendsa-server.cs.vt.edu/ODSA/Books/fu/comp502/fall-2020/Franklin_Fall_2020/html/Diskdrive.html). The change removed a recurring head-to-media contact impulse from normal reads, writes and metadata operations. The load transient represents release from the ramp and suspension. Parking still excites a mechanical stop.
 
-## Validation
+The September approximation tied track changes to `60 / RPM / transfer_duty` seconds. At full duty, a track passes in 8.333 ms at 7,200 RPM and 11.111 ms at 5,400 RPM. The formula accounted for spindle speed but omitted skew, partial tracks and prefetch. Foreground commands now use explicit track boundaries.
 
-Regression tests cover healthy I/O without contact impulses, RPM-dependent
-track cadence, failed sidecar flush recovery, blocked-write/flush ordering,
-short reads, and operations after close. The existing audio reference bounds
-and golden tolerances remain unchanged.
+## When does a write finish?
 
-Sources were consulted on 2026-09-19. Public source links are retained here;
-no recordings or downloaded reference bundles were added.
+| Boundary | Behavior established by the review |
+| --- | --- |
+| Synchronous [block adapter](../clatterdrive/block_frontend.py) | It holds the simulation and backing-store operation together. Reads, flushes, discard and close wait for the active backing write. This limits concurrency on that adapter. WebDAV keeps its own queue. |
+| Backing store | A short read raises an error. A successful close flushes the store and rejects later I/O. The caller can retry a failed close flush. |
+| [Allocation sidecar](../clatterdrive/fs/persistence.py) | The writer creates a unique temporary sibling, flushes Python buffers, calls `os.fsync` and replaces the previous file. A write, flush or replace failure propagates and triggers cleanup. A failure before replacement preserves the previous state and leaves the simulator dirty for retry. |
+
+A sidecar update protects the map as a single file. It cannot commit the host file contents and allocation state together. Directory durability after power loss depends on the host filesystem. Multiple processes sharing a volume have no coordination. See [Python’s fsync reference](https://docs.python.org/3/library/os.html#os.fsync) and [Windows file caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching).
+
+## Regression coverage
+
+The review tested healthy I/O, spindle-dependent timing, recovery from a sidecar flush failure, ordering while a backing write blocks, short reads and calls after close. The audio reference bounds and golden tolerances stayed unchanged.
+
+[Next review · runtime physics](physics-audit.md) · [How to stop and restart a volume](usage.md#stop-and-restart)

@@ -136,7 +136,7 @@ SCENARIOS: tuple[tuple[str, str, str, Workload], ...] = (
     (
         "large-sequential-write",
         "Large Sequential Write",
-        "One large file starts with a few metadata updates, then settles into sequential writing.",
+        "One 4 MiB file starts with a few metadata updates, then settles into sequential writing.",
         _large_sequential_write,
     ),
     (
@@ -154,7 +154,7 @@ SCENARIOS: tuple[tuple[str, str, str, Workload], ...] = (
     (
         "sync-heavy-flushes",
         "Sync Heavy Flushes",
-        "Each small write waits for a flush, followed by an update to the modification time.",
+        "Each of 24 small writes waits for a flush, then updates the modification time.",
         _sync_heavy_flushes,
     ),
 )
@@ -280,60 +280,65 @@ def capture_scenario(
 
 def write_listening_page(results: Sequence[ScenarioResult], output_dir: Path) -> Path:
     rows = []
+    bars = []
+    largest = max((result.event_count for result in results), default=0) or 1
     for result in results:
-        rows.append(
-            f"""
-      <section class="scenario">
-        <h2>{html.escape(result.title)}</h2>
-        <p>{html.escape(result.description)}</p>
-        <audio controls preload="metadata" src="{html.escape(result.wav_path.name)}"></audio>
-        <dl>
-          <div><dt>Physical events</dt><dd>{result.event_count}</dd></div>
-          <div><dt>Audio commands</dt><dd>{result.expanded_event_count}</dd></div>
-          <div><dt>Metadata events</dt><dd>{result.metadata_event_count}</dd></div>
-          <div><dt>Max fragmentation</dt><dd>{result.max_fragmentation_score}</dd></div>
-          <div><dt>RMS</dt><dd>{result.rms:.4f}</dd></div>
-          <div><dt>p95 lag</dt><dd>{result.p95_lag_ms:.1f} ms</dd></div>
-        </dl>
-        <p class="links"><a href="{html.escape(result.events_path.name)}">event trace</a> | <a href="{html.escape(result.metrics_path.name)}">metrics</a></p>
-      </section>"""
-        )
+        key = html.escape(result.name)
+        title = html.escape(result.title)
+        wav = html.escape(result.wav_path.name)
+        count = result.event_count
+        metadata = result.metadata_event_count
+        bars.append(f"""
+  <div class="compare">
+    <a href="#{key}">{title}</a>
+    <div class="bar-bg" aria-hidden="true">
+      <i style="width:{100 * count / largest:.2f}%"><i style="width:{100 * metadata / max(1, count):.2f}%"></i></i>
+    </div>
+    <b>{count}</b>
+  </div>""")
+        rows.append(f"""
+  <section class="scenario panel" id="{key}">
+    <h2>{title}</h2>
+    <p>{html.escape(result.description)}</p>
+    <audio controls preload="metadata" aria-label="{title}" src="{wav}"></audio>
+    <dl>
+      <div><dt>Events</dt><dd>{count}</dd></div>
+      <div><dt>Metadata</dt><dd>{metadata}</dd></div>
+      <div><dt>Duration</dt><dd>{result.duration_s:.2f} s</dd></div>
+    </dl>
+    <details>
+      <summary>Render statistics</summary>
+      <dl>
+        <div><dt>Commands</dt><dd>{result.expanded_event_count}</dd></div>
+        <div><dt>Peak frag. score</dt><dd>{result.max_fragmentation_score}</dd></div>
+        <div><dt>RMS</dt><dd>{result.rms:.4f}</dd></div>
+        <div><dt>Peak</dt><dd>{result.peak:.4f}</dd></div>
+        <div><dt>p95 lag</dt><dd>{result.p95_lag_ms:.1f} ms</dd></div>
+      </dl>
+      <p class="note">The fragmentation score tracks how many pieces a file occupies. RMS and peak describe the digital signal. Lag measures how late the renderer received events.</p>
+    </details>
+    <div class="actions">
+      <a href="{wav}" download>WAV ↓</a>
+      <a href="{html.escape(result.events_path.name)}" download>Event JSON ↓</a>
+      <a href="{html.escape(result.metrics_path.name)}" download>Metrics ↓</a>
+    </div>
+  </section>""")
 
-    page = f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ClatterDrive Workload Audio Samples</title>
-  <style>
-    body {{ margin: 0; font-family: Segoe UI, system-ui, sans-serif; background: #f6f7f9; color: #17191c; }}
-    main {{ max-width: 980px; margin: 0 auto; padding: 32px 20px 48px; }}
-    h1 {{ font-size: 28px; margin: 0 0 8px; }}
-    .intro {{ margin: 0 0 24px; color: #4d535b; }}
-    .scenario {{ border: 1px solid #d8dde4; background: #fff; border-radius: 8px; padding: 18px; margin: 16px 0; }}
-    h2 {{ font-size: 18px; margin: 0 0 6px; }}
-    p {{ line-height: 1.45; }}
-    audio {{ width: 100%; margin: 8px 0 12px; }}
-    dl {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 0; }}
-    dt {{ font-size: 12px; color: #68717c; }}
-    dd {{ margin: 2px 0 0; font-weight: 650; }}
-    .links {{ margin-bottom: 0; font-size: 13px; }}
-  </style>
-</head>
-<body>
-  <main>
-    <h1>ClatterDrive Workload Audio Samples</h1>
-    <p class="intro">Each physical storage event drives one audio command. These demos space the commands out for listening. Download the event trace to see the seek distances and transfer times.</p>
-      <section class="scenario">
-        <h2>Scripted metadata storm</h2>
-        <p>Compare these scripted seeks on a bare drive with the file operations on a case-mounted drive below.</p>
-        <audio controls preload="metadata" src="../metadata-storm.wav"></audio>
-      </section>
-{''.join(rows)}
-  </main>
-</body>
-</html>
-"""
+    page = Path(__file__).with_name("workloads.html").read_text(encoding="utf-8")
+    page = page.replace("<!-- comparison -->", "".join(bars)).replace("<!-- scenarios -->", "".join(rows))
+    if output_dir.resolve() != DEFAULT_OUTPUT_DIR.resolve():
+        # Standalone exports keep their local clips and style. Resolve the rest against the published site.
+        css = (ROOT / "docs/site.css").read_text(encoding="utf-8")
+        page = page.replace('<link rel="stylesheet" href="../../site.css">', f"<style>{css}</style>")
+        site = "https://alexyorke.github.io/clatterdrive/"
+        page = page.replace('href="../../', f'href="{site}').replace('src="../../', f'src="{site}')
+        page = page.replace('href="../lab/', f'href="{site}audio/lab/')
+        # Keep the scripted comparison playable offline in a custom output directory.
+        sample = ROOT / "docs/audio/metadata-storm.wav"
+        target = output_dir / sample.name
+        if sample.resolve() != target.resolve():
+            shutil.copyfile(sample, target)
+        page = page.replace('src="../metadata-storm.wav"', 'src="metadata-storm.wav"')
     output_path = output_dir / "index.html"
     output_path.write_text(page, encoding="utf-8", newline="\n")
     return output_path
@@ -352,11 +357,39 @@ def capture_workload_audio(
     return results
 
 
+def refresh_listening_page(output_dir: Path) -> Path:
+    """Update copy and layout without changing the measured workload runs."""
+    results = []
+    for name, title, description, _ in SCENARIOS:
+        metrics_path = output_dir / f"{name}.metrics.json"
+        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        results.append(ScenarioResult(
+            name=name, title=title, description=description,
+            wav_path=output_dir / f"{name}.wav",
+            events_path=output_dir / f"{name}.events.json",
+            metrics_path=metrics_path,
+            duration_s=metrics["duration_s"],
+            event_count=metrics["event_count"],
+            expanded_event_count=metrics["expanded_event_count"],
+            metadata_event_count=metrics["metadata_event_count"],
+            max_fragmentation_score=metrics["max_fragmentation_score"],
+            max_directory_entry_count=metrics["max_directory_entry_count"],
+            rms=metrics["rms"], peak=metrics["peak"],
+            p95_lag_ms=metrics["audio_lag"]["p95_lag_ms"],
+            max_lag_ms=metrics["audio_lag"]["max_lag_ms"],
+        ))
+    return write_listening_page(results, output_dir)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Capture ClatterDrive workload audio samples and a listening page.")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--runtime-dir", type=Path, default=DEFAULT_RUNTIME_DIR)
+    parser.add_argument("--page-only", action="store_true", help="Use saved metrics and leave the recordings untouched.")
     args = parser.parse_args()
+    if args.page_only:
+        print(refresh_listening_page(args.output_dir))
+        return
     results = capture_workload_audio(output_dir=args.output_dir, runtime_dir=args.runtime_dir)
     print(json.dumps([asdict(result) | {"wav_path": str(result.wav_path)} for result in results], default=str, indent=2))
 

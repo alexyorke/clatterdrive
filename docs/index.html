@@ -1,340 +1,119 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>ClatterDrive Audio Demo</title>
-    <meta
-      name="description"
-      content="Browser-playable sample renders from ClatterDrive, the mechanical HDD behavior and sound simulator."
-    >
-    <style>
-      :root {
-        color-scheme: light;
-        --bg: #f4f0e7;
-        --panel: #fffaf3;
-        --ink: #1f1e1a;
-        --muted: #5d584d;
-        --line: #d8cfbf;
-        --accent: #8c4f2b;
-        --accent-soft: #f3dfca;
-        --shadow: rgba(65, 45, 24, 0.12);
-      }
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hear a hard drive at work · ClatterDrive</title>
+  <meta name="description" content="Listen to synthetic hard drive sounds, compare real file operations and tune a seek motor in your browser.">
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="listen.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="index.html"><img src="mark.svg" width="35" height="35" alt="">ClatterDrive</a>
+    <nav aria-label="Main">
+      <a aria-current="page" href="index.html">Listen</a>
+      <a href="audio/lab/index.html">Drive Lab</a>
+      <a href="audio/workloads/index.html">Workloads</a>
+      <a href="mh-thrash-lab.html">Synth</a>
+      <a href="start.html">Get started</a>
+    </nav>
+    <a class="github" href="https://github.com/alexyorke/clatterdrive">GitHub ↗</a>
+  </div>
+</header>
+<main id="main" class="wrap">
+<section class="hero">
+  <div>
+    <div class="tag">Mechanical hard drive simulator</div>
+    <h1>Hear a hard<br>drive at work<span>.</span></h1>
+    <p>ClatterDrive turns file activity into the whir, clicks and chatter of a spinning disk. Listen here or run it on your own computer.</p>
+    <div class="actions">
+      <button class="btn orange transport" id="demo"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path class="play" d="M5 3 21 12 5 21Z"/><path class="pause" d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg><span>Play demo</span></button>
+      <a class="btn" href="start.html">Run locally <span aria-hidden="true">→</span></a>
+    </div>
+  </div>
+  <figure><img src="drive.svg" width="610" height="405" alt="Open drive showing a platter and a copper voice coil at the opposite end of the head arm"></figure>
+</section>
 
-      * {
-        box-sizing: border-box;
-      }
-
-      body {
-        margin: 0;
-        font-family: Georgia, "Times New Roman", serif;
-        color: var(--ink);
-        background:
-          radial-gradient(circle at top left, #fff8eb 0, transparent 28rem),
-          linear-gradient(180deg, #efe6d7 0, var(--bg) 16rem, #f7f2e9 100%);
-      }
-
-      main {
-        width: min(72rem, calc(100vw - 2rem));
-        margin: 0 auto;
-        padding: 2.5rem 0 4rem;
-      }
-
-      .hero {
-        display: grid;
-        grid-template-columns: 1.1fr 0.9fr;
-        gap: 1.5rem;
-        align-items: stretch;
-        margin-bottom: 1.5rem;
-      }
-
-      .panel {
-        background: rgba(255, 250, 243, 0.9);
-        border: 1px solid var(--line);
-        border-radius: 1.25rem;
-        box-shadow: 0 0.9rem 2rem var(--shadow);
-      }
-
-      .hero-copy {
-        padding: 2rem 2rem 1.75rem;
-      }
-
-      .eyebrow {
-        margin: 0 0 0.5rem;
-        text-transform: uppercase;
-        letter-spacing: 0.12em;
-        font-size: 0.78rem;
-        color: var(--accent);
-        font-weight: 700;
-      }
-
-      h1 {
-        margin: 0;
-        font-size: clamp(2.2rem, 4vw, 3.6rem);
-        line-height: 0.96;
-      }
-
-      .subtitle {
-        margin: 0.9rem 0 0;
-        max-width: 34rem;
-        color: var(--muted);
-        font-size: 1.04rem;
-        line-height: 1.55;
-      }
-
-      .hero-links {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.75rem;
-        margin-top: 1.3rem;
-      }
-
-      .hero-links a {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.35rem;
-        padding: 0.75rem 1rem;
-        border-radius: 999px;
-        text-decoration: none;
-        color: var(--ink);
-        background: var(--accent-soft);
-        border: 1px solid #e4c7a8;
-        font-weight: 600;
-      }
-
-      .scene {
-        padding: 1.2rem;
-        display: grid;
-        place-items: center;
-        min-height: 18rem;
-        background:
-          linear-gradient(180deg, rgba(255, 247, 232, 0.95), rgba(245, 237, 224, 0.92)),
-          linear-gradient(135deg, rgba(140, 79, 43, 0.06), transparent 60%);
-      }
-
-      .scene svg {
-        width: 100%;
-        height: auto;
-        display: block;
-      }
-
-      .samples {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 1rem;
-      }
-
-      .sample-card {
-        padding: 1.25rem;
-      }
-
-      .sample-card h2 {
-        margin: 0 0 0.35rem;
-        font-size: 1.3rem;
-      }
-
-      .sample-card p {
-        margin: 0.45rem 0 0;
-        color: var(--muted);
-        line-height: 1.55;
-      }
-
-      .sample-card audio {
-        width: 100%;
-        margin-top: 1rem;
-      }
-
-      .meta {
-        margin-top: 0.8rem;
-        padding-top: 0.8rem;
-        border-top: 1px solid var(--line);
-        font-size: 0.96rem;
-      }
-
-      .meta strong {
-        color: var(--ink);
-      }
-
-      .downloads {
-        margin-top: 0.85rem;
-        display: flex;
-        gap: 0.8rem;
-        flex-wrap: wrap;
-      }
-
-      .downloads a {
-        color: var(--accent);
-        font-weight: 600;
-      }
-
-      .notes {
-        margin-top: 1rem;
-        padding: 1.25rem 1.35rem;
-      }
-
-      .notes h2 {
-        margin: 0 0 0.6rem;
-        font-size: 1.25rem;
-      }
-
-      .notes p {
-        margin: 0.35rem 0;
-        color: var(--muted);
-        line-height: 1.6;
-      }
-
-      code {
-        font-family: "Cascadia Code", Consolas, monospace;
-        font-size: 0.95em;
-        background: rgba(95, 78, 56, 0.08);
-        padding: 0.12rem 0.35rem;
-        border-radius: 0.35rem;
-      }
-
-      @media (max-width: 860px) {
-        .hero,
-        .samples {
-          grid-template-columns: 1fr;
-        }
-
-        main {
-          width: min(42rem, calc(100vw - 1rem));
-          padding-top: 1rem;
-        }
-      }
-    </style>
-  </head>
-  <body>
-    <main>
-      <section class="hero">
-        <article class="panel hero-copy">
-          <p class="eyebrow">ClatterDrive Audio Demo</p>
-          <h1>Mechanical HDD behavior, rendered as sound.</h1>
-          <p class="subtitle">
-            These are browser-playable renders from the current ClatterDrive engine. They are not
-            recordings of a real disk and they are not bundled sound effects. Each clip comes from
-            a different simulated workload and mounting condition so the low end, tick texture, and
-            enclosure bloom actually change.
-          </p>
-          <div class="hero-links">
-            <a href="./audio/lab/index.html">Open Drive Lab</a>
-            <a href="https://github.com/alexyorke/clatterdrive">View repo</a>
-            <a href="https://github.com/alexyorke/clatterdrive/blob/master/README.md">Read the README</a>
-          </div>
-        </article>
-        <aside class="panel scene" aria-label="Drive and desk illustration">
-          <svg viewBox="0 0 480 320" role="img">
-            <defs>
-              <linearGradient id="table-top" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#7a5133"></stop>
-                <stop offset="100%" stop-color="#5b3924"></stop>
-              </linearGradient>
-              <linearGradient id="enclosure" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#d0d5da"></stop>
-                <stop offset="100%" stop-color="#9ca3aa"></stop>
-              </linearGradient>
-              <linearGradient id="cover" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#f3f4f5"></stop>
-                <stop offset="100%" stop-color="#d6dadd"></stop>
-              </linearGradient>
-            </defs>
-
-            <rect x="0" y="232" width="480" height="88" rx="18" fill="url(#table-top)"></rect>
-            <rect x="76" y="108" width="328" height="118" rx="18" fill="url(#enclosure)" stroke="#5c636b" stroke-width="3"></rect>
-            <rect x="96" y="82" width="288" height="118" rx="20" fill="url(#cover)" stroke="#7b8087" stroke-width="3"></rect>
-            <circle cx="220" cy="140" r="50" fill="#edf0f2" stroke="#828890" stroke-width="5"></circle>
-            <circle cx="220" cy="140" r="7" fill="#7e838b"></circle>
-            <path d="M220 140 L286 112" stroke="#a4abb3" stroke-width="7" stroke-linecap="round"></path>
-            <path d="M286 112 L324 138" stroke="#6b727a" stroke-width="12" stroke-linecap="round"></path>
-            <circle cx="287" cy="112" r="8" fill="#666d75"></circle>
-            <rect x="308" y="128" width="34" height="22" rx="6" fill="#535a61"></rect>
-            <circle cx="110" cy="96" r="6" fill="#7e838b"></circle>
-            <circle cx="370" cy="96" r="6" fill="#7e838b"></circle>
-            <circle cx="110" cy="186" r="6" fill="#7e838b"></circle>
-            <circle cx="370" cy="186" r="6" fill="#7e838b"></circle>
-
-            <path d="M78 224 C120 210, 164 206, 216 214" fill="none" stroke="#8c4f2b" stroke-width="4" stroke-dasharray="6 6"></path>
-            <path d="M404 224 C354 207, 310 205, 258 213" fill="none" stroke="#8c4f2b" stroke-width="4" stroke-dasharray="6 6"></path>
-            <text x="48" y="72" font-size="18" fill="#5d584d">cover</text>
-            <text x="146" y="146" font-size="18" fill="#5d584d">platter</text>
-            <text x="274" y="102" font-size="18" fill="#5d584d">actuator</text>
-            <text x="124" y="258" font-size="18" fill="#fff4e8">desk / table resonance</text>
-          </svg>
-        </aside>
-      </section>
-
-      <section class="samples" aria-label="Audio sample players">
-        <article class="panel sample-card">
-          <h2>Spin-up, idle, park</h2>
-          <p>
-            Listen for the motor climbing in pitch, the heads loading, a few short seeks,
-            and the final click as the arm parks.
-          </p>
-          <audio controls preload="none">
-            <source src="./audio/spinup-idle-park.wav" type="audio/wav">
-          </audio>
-          <div class="meta">
-            The desk vibrates with the drive, bringing out the lower notes as the motor speeds up.
-          </div>
-          <div class="downloads">
-            <a href="./audio/spinup-idle-park.wav">Direct WAV</a>
-            <a href="https://github.com/alexyorke/clatterdrive/blob/master/samples/spinup-idle-park.wav">Repo file</a>
-          </div>
-        </article>
-
-        <article class="panel sample-card">
-          <h2>Idle to standby to wake</h2>
-          <p>
-            The arm parks and the spindle coasts to a stop. After a quiet pause the drive wakes
-            and starts reading again.
-          </p>
-          <audio controls preload="none">
-            <source src="./audio/idle-standby-wake.wav" type="audio/wav">
-          </audio>
-          <div class="meta">
-            This desk-mounted demo compresses the power cycle into seven seconds.
-          </div>
-          <div class="downloads">
-            <a href="./audio/idle-standby-wake.wav">Direct WAV</a>
-            <a href="https://github.com/alexyorke/clatterdrive/blob/master/samples/idle-standby-wake.wav">Repo file</a>
-          </div>
-        </article>
-
-        <article class="panel sample-card">
-          <h2>Metadata storm</h2>
-          <p>
-            Short runs of nearby directory updates alternate with longer seeks back to the
-            journal. The gaps between groups represent pauses between file operations.
-          </p>
-          <audio controls preload="none">
-            <source src="./audio/metadata-storm.wav" type="audio/wav">
-          </audio>
-          <div class="meta">
-            The exposed drive makes the clicks as the arm accelerates and brakes easier to hear.
-          </div>
-          <div class="downloads">
-            <a href="./audio/metadata-storm.wav">Direct WAV</a>
-            <a href="https://github.com/alexyorke/clatterdrive/blob/master/samples/metadata-storm.wav">Repo file</a>
-          </div>
-        </article>
-      </section>
-
-      <section class="panel notes">
-        <h2>How these were made</h2>
-        <p>
-          The same repo that serves the fake drive also renders these clips. Regenerate them with
-          <code>uv run python -m tools.generate_readme_demo_samples</code>.
-        </p>
-        <p>
-          <a href="./audio/workloads/index.html">Listen to four simulated file workloads</a>
-          and inspect the storage events behind each recording.
-        </p>
-        <p>
-          The clips use peak normalization for browser playback. The live drive keeps its own
-          gain. Read the <a href="./firmware.md">firmware and physics notes</a> for the
-          measurement method, sources and limits of the model.
-        </p>
-      </section>
-    </main>
-  </body>
+<section class="dark deck" aria-label="Audio player">
+  <audio id="audio" controls preload="metadata" src="audio/spinup-idle-park.wav"></audio>
+  <div class="transport-bar" hidden>
+    <button class="transport" id="toggle" aria-label="Play"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path class="play" d="M5 3 21 12 5 21Z"/><path class="pause" d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg></button>
+    <div aria-live="polite"><small id="mount">Desktop · On a desk</small><h2 id="title">Spin-up &amp; park</h2></div>
+    <div class="wave">
+      <canvas aria-hidden="true"></canvas>
+      <input type="range" id="time" min="0" step=".01" value="0" max="16.5" aria-label="Playback position">
+    </div>
+    <output id="clock" aria-live="off">0.00 / 16.50 s</output>
+    <div class="options">
+      <button id="loop" aria-pressed="false" title="Loop clip" aria-label="Loop clip">
+        <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="1.9" fill="none" aria-hidden="true">
+          <path d="M3 11V9a4 4 0 0 1 4-4h13m-4-4 4 4-4 4m5 4v2a4 4 0 0 1-4 4H4m4 4-4-4 4-4"/>
+        </svg>
+      </button>
+      <a href="audio/spinup-idle-park.wav" id="save" download aria-label="Download current WAV" title="Download WAV"><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" stroke="currentColor" stroke-width="1.9" fill="none"><path d="M12 2v13m-6-6 6 6 6-6M4 15v5h16v-5"/></svg></a>
+    </div>
+  </div>
+  <p role="alert" id="error" hidden>Playback failed. Download the WAV or check that the audio folder is next to this page.</p>
+</section>
+<section class="library">
+  <div class="row"><h2>Sound library</h2><small>05 clips &nbsp; / &nbsp; 44.1 kHz WAV</small></div>
+  <ol>
+    <li class="track">
+      <button data-clip="spinup-idle-park" data-mount="Desktop · On a desk" data-duration="16.5" aria-pressed="true" disabled>
+        <span class="num">01</span><span class="circle"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path class="play" d="M5 3 21 12 5 21Z"/><path class="pause" d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg></span>
+        <strong>Spin-up & park</strong><span class="desc">A rising whine, a burst of seeks and a final parking click.</span><span class="num">16.50 s</span>
+      </button>
+      <a href="audio/spinup-idle-park.wav" download aria-label="Download Spin-up & park WAV" title="Download WAV"><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" stroke="currentColor" stroke-width="1.9" fill="none"><path d="M12 2v13m-6-6 6 6 6-6M4 15v5h16v-5"/></svg></a>
+    </li>
+    <li class="track">
+      <button data-clip="idle-standby-wake" data-mount="Desktop · On a desk" data-duration="7" aria-pressed="false" disabled>
+        <span class="num">02</span><span class="circle"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path class="play" d="M5 3 21 12 5 21Z"/><path class="pause" d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg></span>
+        <strong>Standby & wake</strong><span class="desc">The motor coasts to a stop and starts again. This cycle is shortened.</span><span class="num">7.00 s</span>
+      </button>
+      <a href="audio/idle-standby-wake.wav" download aria-label="Download Standby & wake WAV" title="Download WAV"><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" stroke="currentColor" stroke-width="1.9" fill="none"><path d="M12 2v13m-6-6 6 6 6-6M4 15v5h16v-5"/></svg></a>
+    </li>
+    <li class="track">
+      <button data-clip="metadata-storm" data-mount="Desktop · Bare drive" data-duration="6" aria-pressed="false" disabled>
+        <span class="num">03</span><span class="circle"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path class="play" d="M5 3 21 12 5 21Z"/><path class="pause" d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg></span>
+        <strong>Metadata storm</strong><span class="desc">Short jumps between directory records produce a dry, uneven chatter.</span><span class="num">6.00 s</span>
+      </button>
+      <a href="audio/metadata-storm.wav" download aria-label="Download Metadata storm WAV" title="Download WAV"><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" stroke="currentColor" stroke-width="1.9" fill="none"><path d="M12 2v13m-6-6 6 6 6-6M4 15v5h16v-5"/></svg></a>
+    </li>
+    <li class="track">
+      <button data-clip="lab/Ultrastar" data-mount="WD · Bare drive" data-duration="8.35" aria-pressed="false" disabled>
+        <span class="num">04</span><span class="circle"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path class="play" d="M5 3 21 12 5 21Z"/><path class="pause" d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg></span>
+        <strong>Ultrastar DC HC550</strong><span class="desc">After two seconds of idle, random reads turn into a sharp rattle.</span><span class="num">8.35 s</span>
+      </button>
+      <a href="audio/lab/Ultrastar.wav" download aria-label="Download Ultrastar DC HC550 WAV" title="Download WAV"><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" stroke="currentColor" stroke-width="1.9" fill="none"><path d="M12 2v13m-6-6 6 6 6-6M4 15v5h16v-5"/></svg></a>
+    </li>
+    <li class="track">
+      <button data-clip="lab/IronWolf" data-mount="Seagate · Bare drive" data-duration="8.27" aria-pressed="false" disabled>
+        <span class="num">05</span><span class="circle"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path class="play" d="M5 3 21 12 5 21Z"/><path class="pause" d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg></span>
+        <strong>IronWolf Pro 16 TB</strong><span class="desc">Listen for the quieter clicks over the hum, then a long read at 6.5 s.</span><span class="num">8.27 s</span>
+      </button>
+      <a href="audio/lab/IronWolf.wav" download aria-label="Download IronWolf Pro 16 TB WAV" title="Download WAV"><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" stroke="currentColor" stroke-width="1.9" fill="none"><path d="M12 2v13m-6-6 6 6 6-6M4 15v5h16v-5"/></svg></a>
+    </li>
+  </ol>
+  <p class="note">These WAVs come from the simulator. The desktop app generates sound as you use it. Demo levels vary by clip, so start with your volume low.</p>
+</section>
+<section class="section split">
+  <div><h2>What makes a click?</h2><p>The voice coil swings the arm to reach a new track. Accelerating and braking the arm sends a vibration through the case. In Drive Lab, pause on a click to see the current change direction.</p>
+    <div class="actions"><a class="btn primary" href="audio/lab/index.html">Open Drive Lab →</a></div></div>
+  <div><h2>Try a different rhythm</h2><p>Compare one big write with 96 tiny files. Then try building a loop of your own. Change the timing between clicks or stretch the ringing of the drive body.</p>
+    <div class="actions"><a class="btn" href="audio/workloads/index.html">Compare workloads →</a><a class="btn" href="mh-thrash-lab.html">Tune a loop →</a></div></div>
+</section>
+</main>
+<footer class="wrap">
+  <span>ClatterDrive &nbsp; / &nbsp; HDD simulator</span>
+  <a href="start.html">Run locally</a>
+  <a href="https://github.com/alexyorke/clatterdrive/blob/master/docs/firmware.md">Physics &amp; sources ↗</a>
+  <a href="https://github.com/alexyorke/clatterdrive/issues">Report an issue ↗</a>
+</footer>
+<script src="audio/peaks.js"></script>
+<script src="listen.js"></script>
+</body>
 </html>
