@@ -217,6 +217,7 @@
             enclosure bloom actually change.
           </p>
           <div class="hero-links">
+            <a href="./audio/lab/index.html">Open Drive Lab</a>
             <a href="https://github.com/alexyorke/clatterdrive">View repo</a>
             <a href="https://github.com/alexyorke/clatterdrive/blob/master/README.md">Read the README</a>
           </div>
@@ -266,15 +267,14 @@
         <article class="panel sample-card">
           <h2>Spin-up, idle, park</h2>
           <p>
-            Cold power-on through spindle run-up, early servo activity, a short idle period, then
-            a final park. This one uses the desk-coupled mounting profile.
+            Listen for the motor climbing in pitch, the heads loading, a few short seeks,
+            and the final click as the arm parks.
           </p>
           <audio controls preload="none">
             <source src="./audio/spinup-idle-park.wav" type="audio/wav">
           </audio>
           <div class="meta">
-            <strong>Why it sounds this way:</strong> the desk/table structure path adds more low
-            body during run-up, while the late sharp transient is modeled park/contact behavior.
+            The desk vibrates with the drive, bringing out the lower notes as the motor speeds up.
           </div>
           <div class="downloads">
             <a href="./audio/spinup-idle-park.wav">Direct WAV</a>
@@ -285,16 +285,14 @@
         <article class="panel sample-card">
           <h2>Idle to standby to wake</h2>
           <p>
-            Active drive, park into a quieter standby-like state, then wake back into seek and
-            transfer activity. This is also rendered with the desk-coupled profile.
+            The arm parks and the spindle coasts to a stop. After a quiet pause the drive wakes
+            and starts reading again.
           </p>
           <audio controls preload="none">
             <source src="./audio/idle-standby-wake.wav" type="audio/wav">
           </audio>
           <div class="meta">
-            <strong>Why it sounds this way:</strong> the low-frequency mounting path stays present
-            through the wake cycle, so the main contrast is the park/wake transition rather than a
-            simple change in seek rate.
+            This desk-mounted demo compresses the power cycle into seven seconds.
           </div>
           <div class="downloads">
             <a href="./audio/idle-standby-wake.wav">Direct WAV</a>
@@ -305,16 +303,14 @@
         <article class="panel sample-card">
           <h2>Metadata storm</h2>
           <p>
-            Dense bursts of metadata and journal-style seeks with occasional recalibration-like
-            interruptions and heavier flush-like jumps, rendered with the bright bare-drive lab
-            profile.
+            Short runs of nearby directory updates alternate with longer seeks back to the
+            journal. The gaps between groups represent pauses between file operations.
           </p>
           <audio controls preload="none">
             <source src="./audio/metadata-storm.wav" type="audio/wav">
           </audio>
           <div class="meta">
-            <strong>Why it sounds this way:</strong> this one strips away most desk/enclosure bloom
-            so the servo-wedge tick texture and brighter exposed seek structure are easier to hear.
+            The exposed drive makes the clicks as the arm accelerates and brakes easier to hear.
           </div>
           <div class="downloads">
             <a href="./audio/metadata-storm.wav">Direct WAV</a>
@@ -330,13 +326,13 @@
           <code>uv run python -m tools.generate_readme_demo_samples</code>.
         </p>
         <p>
-          The current README and this page intentionally use three different situations rather than
-          three almost-identical steady-state loops, so the differences in structure coupling,
-          power-state behavior, and seek texture are actually audible.
+          <a href="./audio/workloads/index.html">Listen to four simulated file workloads</a>
+          and inspect the storage events behind each recording.
         </p>
         <p>
-          These public demo clips are peak-normalized for browser playback. The normalization is
-          only for the checked-in sample artifacts; it does not change the live engine model.
+          The clips use peak normalization for browser playback. The live drive keeps its own
+          gain. Read the <a href="./firmware.md">firmware and physics notes</a> for the
+          measurement method, sources and limits of the model.
         </p>
       </section>
     </main>

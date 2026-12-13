@@ -8,6 +8,7 @@ from .scheduler_core import (
     build_request,
     can_submit,
     completion_ids,
+    dispatchable_tags,
     merge_request,
     outstanding_after_completion,
     outstanding_after_submit,
@@ -161,7 +162,11 @@ class OSScheduler:
                     self.condition.wait(timeout=0.05)
                 if not self.running and not self.staging_queue:
                     return
-                queued_requests = tuple(pending.request for pending in self.staging_queue)
+                ncq_depth = max(1, min(32, getattr(self.hdd_model, "ncq_depth", self.max_queue_depth)))
+                queued_requests = dispatchable_tags(
+                    tuple(pending.request for pending in self.staging_queue),
+                    block_bytes=self.hdd_model.block_bytes, ncq_depth=ncq_depth,
+                )
                 try:
                     current_lba = self.hdd_model.get_estimated_lba()
                 except Exception:
@@ -169,8 +174,14 @@ class OSScheduler:
                     # dispatch path so real I/O can report its own outcome.
                     current_lba = 0
                 estimate_positioning = getattr(self.hdd_model, "estimate_positioning_ms", None)
+                estimate_tags = getattr(self.hdd_model, "estimate_tags", None)
                 positioning_costs = None
-                if callable(estimate_positioning):
+                if callable(estimate_tags):
+                    try:
+                        positioning_costs = estimate_tags(queued_requests)
+                    except Exception:
+                        positioning_costs = None
+                elif callable(estimate_positioning):
                     try:
                         positioning_costs = {
                             request.id: estimate_positioning(request.lba, request.size)
@@ -203,7 +214,7 @@ class OSScheduler:
                     request.is_write,
                     op_kind=request.op_kind,
                     force_unit_access=request.sync,
-                    queue_depth=min(queue_depth, self.max_queue_depth),
+                    queue_depth=min(queue_depth, self.max_queue_depth, ncq_depth),
                     extent_count=request.extent_count,
                     directory_entry_count=request.directory_entry_count,
                     fragmentation_score=request.fragmentation_score,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Mapping, Sequence
 from collections import deque
 from typing import Any
 
@@ -40,8 +41,10 @@ from .core import (
     zone_for_cyl,
     zone_for_lba,
 )
+from .firmware import CommandPlan, maintenance_motion, plan_command, predict_access_ms, spindle_phase
 from ..profiles import DriveProfile, resolve_drive_profile_from_env
 from ..runtime.deps import RuntimeDeps
+from ..scheduler_core import SchedulerRequest
 from ..storage_events import NullStorageEventSink, StorageEvent, StorageEventSink
 
 
@@ -86,8 +89,10 @@ class HDDLatencyModel:
         drive_profile: str | DriveProfile | None = None,
         event_sink: StorageEventSink | None = None,
         deps: RuntimeDeps | None = None,
-        enable_retry_recovery: bool = True,
+        enable_retry_recovery: bool = False,
         enable_background_scan: bool = True,
+        automatic_maintenance: bool = True,
+        weak_sectors: Mapping[int, int] | None = None,
     ) -> None:
         self.deps = deps or RuntimeDeps()
         self.clock = self.deps.clock
@@ -149,7 +154,6 @@ class HDDLatencyModel:
         self.command_overhead_ms = resolved_drive.command_overhead_ms
         self.command_overhead_by_kind = dict(resolved_drive.command_overheads_by_kind)
         self.queue_depth_penalty_ms = resolved_drive.queue_depth_penalty_ms
-        self.flush_penalty_ms = 4.0
         self.read_ahead_blocks = max(8, (read_ahead_kb * 1024) // block_bytes)
         self.write_cache_bytes = write_cache_mb * 1024 * 1024
         self.dirty_expire_s = dirty_expire_ms / 1000.0
@@ -223,6 +227,7 @@ class HDDLatencyModel:
             aam_seek_penalty=self.aam_seek_penalty,
         )
 
+        self.spindle_phase: float | None = None
         self.current_cyl = 0
         self.current_head = 0
         self.current_sector = 0
@@ -235,6 +240,7 @@ class HDDLatencyModel:
         if not start_ready:
             self.current_rpm = 0.0
 
+        self.lookahead: tuple[CacheSpan, int, float, float] | None = None
         self.read_cache: deque[CacheSpan] = deque(maxlen=16)
         self.last_read_end_lba = -1
         self.read_ahead_window_blocks = 0
@@ -254,7 +260,19 @@ class HDDLatencyModel:
         self.last_startup_total_ms: float = 0.0
         self.last_idle_calibration_time = 0.0
         self.event_sink: StorageEventSink = event_sink or NullStorageEventSink()
-        self.enable_retry_recovery = enable_retry_recovery
+        # Fault injection is explicitly opt-in. Recoverable defects are
+        # tied to media addresses, independent of request size or tag count.
+        self.enable_retry_recovery = enable_retry_recovery or weak_sectors is not None
+        if weak_sectors is None:
+            self.weak_sectors = {
+                lba: count for lba, count in ((9017, 1), (24713, 2), (48329, 3))
+                if lba < self.addressable_blocks
+            }
+        else:
+            self.weak_sectors = dict(weak_sectors)
+            if any(not 0 <= lba < self.addressable_blocks or not 1 <= count <= 32
+                   for lba, count in self.weak_sectors.items()):
+                raise ValueError("weak sectors must be in range with 1 to 32 recovery passes")
         self.enable_background_scan = enable_background_scan
         self.background_busy_until = 0.0
         self.background_scan_lba = 0
@@ -267,7 +285,8 @@ class HDDLatencyModel:
         self.background_scan_blocks = max(16, min(self.read_ahead_blocks, 256))
         self.running = True
         self.background_thread = threading.Thread(target=self._background_tasks_loop, daemon=True)
-        self.background_thread.start()
+        if automatic_maintenance:
+            self.background_thread.start()
 
     def _build_zones(self, outer_rate: float, inner_rate: float, zone_count: int = 8) -> list[Zone]:
         return list(
@@ -291,7 +310,8 @@ class HDDLatencyModel:
                 transition_thread = self.transition_thread
         if transition_thread is not None and transition_thread is not threading.current_thread():
             transition_thread.join(timeout=2.0)
-        self.background_thread.join(timeout=2.0)
+        if self.background_thread.is_alive():
+            self.background_thread.join(timeout=2.0)
 
     def reset_caches(self) -> None:
         with self.lock:
@@ -301,6 +321,7 @@ class HDDLatencyModel:
         with self.lock:
             if self.transition_cancel is not None:
                 self.transition_cancel.set()
+            self.spindle_phase = None
             self.power_state = "power_on"
             self.current_rpm = 0.0
             self.heads_loaded = False
@@ -316,6 +337,7 @@ class HDDLatencyModel:
             self.transition_error = None
 
     def _clear_read_cache_locked(self) -> None:
+        self.lookahead = None
         self.read_cache.clear()
         self.last_read_end_lba = -1
         self.read_ahead_window_blocks = 0
@@ -332,6 +354,7 @@ class HDDLatencyModel:
             last_access_time=self.last_access_time,
             position_updated_at=self.position_updated_at,
             load_unload_count=self.load_unload_count,
+            spindle_phase=self.spindle_phase,
         )
 
     def _core_transition_state(self) -> TransitionState:
@@ -443,67 +466,7 @@ class HDDLatencyModel:
             stages,
             initial_heads_loaded=initial_heads_loaded,
         )
-        previous_time_ms = 0.0
-        for point in trace:
-            self._sleep_ms(max(point.time_ms - previous_time_ms, 0.0))
-            previous_time_ms = point.time_ms
-            if cancel_event.is_set() or not self.running:
-                return False
-            with self.lock:
-                if self.transition_cancel is not cancel_event:
-                    return False
-                self.transition_stage = point.stage
-                self.current_rpm = point.rpm
-                self.power_state = "starting"
-                if point.head_load_event and not self.heads_loaded:
-                    self.heads_loaded = True
-                elif not point.heads_loaded:
-                    self.heads_loaded = False
-
-            motion_duration_ms, settle_duration_ms = (
-                self._actuator_profile(
-                    seek_distance=point.seek_distance,
-                    queue_depth=1,
-                    op_kind="metadata",
-                    is_flush=False,
-                    is_cal=point.is_calibration,
-                    is_park=False,
-                    is_sequential=False,
-                )
-            )
-            if point.seek_distance > 0.0:
-                self._publish_event(
-                    point.rpm,
-                    target_rpm=self.target_rpm,
-                    seek_trigger=True,
-                    seek_dist=point.seek_distance,
-                    queue_depth=1,
-                    op_kind="metadata",
-                    is_spinup=point.is_spinup,
-                    motion_duration_ms=motion_duration_ms,
-                    settle_duration_ms=settle_duration_ms,
-                )
-            if point.is_calibration:
-                self._publish_event(
-                    point.rpm,
-                    target_rpm=self.target_rpm,
-                    queue_depth=1,
-                    op_kind="metadata",
-                    is_cal=True,
-                    is_spinup=point.is_spinup,
-                    motion_duration_ms=motion_duration_ms,
-                    settle_duration_ms=settle_duration_ms,
-                )
-            if point.seek_distance <= 0.0 and not point.is_calibration:
-                self._publish_event(
-                    point.rpm,
-                    target_rpm=self.target_rpm,
-                    queue_depth=1,
-                    op_kind="data",
-                    is_spinup=point.is_spinup,
-                )
-
-        return True
+        return self._play_transition("startup", trace, cancel_event)
 
     def _run_spindown_trace(
         self,
@@ -517,32 +480,69 @@ class HDDLatencyModel:
             stages,
             initial_heads_loaded=initial_heads_loaded,
         )
-        previous_time_ms = 0.0
+        return self._play_transition(kind, trace, cancel_event)
+
+    def _play_transition(
+        self, kind: str, trace: Sequence[StartupTracePoint], cancel_event: threading.Event,
+    ) -> bool:
+        start = self.clock.now()
+        previous_ms = 0.0
         for point in trace:
-            self._sleep_ms(max(point.time_ms - previous_time_ms, 0.0))
-            previous_time_ms = point.time_ms
+            if self.latency_scale > 0:
+                elapsed_ms = (self.clock.now() - start) * 1000.0 / self.latency_scale
+                self._sleep_ms(max(point.time_ms - elapsed_ms, 0.0))
             if cancel_event.is_set() or not self.running:
                 return False
             with self.lock:
                 if self.transition_cancel is not cancel_event:
                     return False
-                self.transition_stage = point.stage
-                self.current_rpm = point.rpm
-                self.power_state = "spinning_down" if kind == "spindown" else "slowing_to_low_rpm"
-                if self.heads_loaded and not point.heads_loaded:
-                    self.heads_loaded = False
-                    self.load_unload_count += 1
-
-            self._publish_event(
-                point.rpm,
-                target_rpm=0.0 if kind == "spindown" else self.low_rpm_rpm,
-                is_park=point.park_event,
-                queue_depth=1,
-                op_kind="metadata" if point.park_event or point.stage == "spindle_lock" else "data",
-                motion_duration_ms=2.4 if point.park_event else 0.0,
-                settle_duration_ms=1.8 if point.park_event else 0.0,
-            )
+                self.apply_power_sample(kind, point, point.time_ms - previous_ms)
+            previous_ms = point.time_ms
         return True
+
+    def _maintenance_motion(self, mode: str, distance: float, setpoint: float) -> None:
+        now = self.clock.now()
+        self._advance_lookahead(now)
+        self.lookahead = None
+        self.spindle_phase = spindle_phase(self.core_config, self._core_mechanical_state(), now)
+        self.position_updated_at = now
+        self.current_cyl, event = maintenance_motion(
+            self.core_config, self.current_cyl, mode, distance, at=now, rpm=self.current_rpm,
+            power=self.power_state, setpoint=setpoint,
+        )
+        self.current_head = 0
+        self.current_sector = 0
+        if self.power_state == "active":
+            self.background_busy_until = now + (event.motion_duration_ms + event.settle_duration_ms) / 1000.0
+        self.event_sink.publish_event(event)
+
+    def apply_power_sample(self, kind: str, point: StartupTracePoint, interval_ms: float) -> None:
+        """Apply one controller speed observation. Offline demos use the same path."""
+        with self.lock:
+            now = self.clock.now()
+            if point.time_ms == 0 or self.spindle_phase is None:
+                self.spindle_phase = spindle_phase(self.core_config, self._core_mechanical_state(), now)
+            turns = (self.current_rpm + point.rpm) * interval_ms / 120000.0
+            self.spindle_phase = (self.spindle_phase + turns) % 1.0
+            self.position_updated_at = now
+            self.transition_stage = point.stage
+            self.current_rpm = point.rpm
+            self.power_state = {
+                "startup": "starting", "slowdown": "slowing_to_low_rpm", "spindown": "spinning_down",
+            }[kind]
+            if self.heads_loaded and not point.heads_loaded:
+                self.load_unload_count += 1
+            self.heads_loaded = point.heads_loaded
+            setpoint = self.target_rpm if kind == "startup" else (0.0 if kind == "spindown" else self.low_rpm_rpm)
+            if point.park_event:
+                self._maintenance_motion("park", 0.0, setpoint)
+            elif point.heads_loaded and (point.seek_distance or point.is_calibration):
+                mode = "seek" if point.seek_distance else "calibration"
+                self._maintenance_motion(mode, point.seek_distance, setpoint)
+            else:
+                self._publish_event(
+                    point.rpm, target_rpm=setpoint, op_kind="background", is_spinup=point.is_spinup,
+                )
 
     def _finish_transition(self, cancel_event: threading.Event, kind: str, origin: str) -> None:
         with self.lock:
@@ -583,69 +583,19 @@ class HDDLatencyModel:
         stages: list[StartupStage],
         cancel_event: threading.Event,
     ) -> None:
-        if kind in {"startup", "spindown", "slowdown"}:
-            try:
-                if kind == "startup":
-                    completed = self._run_startup_trace(origin, stages, cancel_event)
-                else:
-                    completed = self._run_spindown_trace(kind, stages, cancel_event)
-                if completed:
-                    self._finish_transition(cancel_event, kind, origin)
-            except Exception as exc:
-                with self.lock:
-                    if self.transition_cancel is cancel_event:
-                        self.transition_error = exc
-            finally:
-                with self.lock:
-                    if self.transition_cancel is cancel_event:
-                        self.transition_thread = None
-                        self.transition_cancel = None
-                        self.transition_kind = None
-                        self.transition_origin = None
-                        self.transition_stage = None
-                        self.transition_total_ms = 0.0
-            return
         try:
-            for stage in stages:
-                slices = max(1, min(8, math.ceil(stage.duration_ms / 500.0)))
-                slice_ms = stage.duration_ms / slices
-                for index in range(slices):
-                    if cancel_event.is_set() or not self.running:
-                        return
-                    progress = (index + 1) / slices
-                    rpm = stage.start_rpm + (stage.end_rpm - stage.start_rpm) * progress
-                    is_cal = stage.calibration_pulses > 0 and index < stage.calibration_pulses
-                    seek_trigger = stage.head_load and index == 0
-                    park = stage.park and index == 0
-                    with self.lock:
-                        if self.transition_cancel is not cancel_event:
-                            return
-                        self.transition_stage = stage.name
-                        self.current_rpm = rpm
-                        if kind == "startup":
-                            self.power_state = "starting"
-                        else:
-                            self.power_state = "spinning_down"
-                        if stage.head_unload and index == 0 and self.heads_loaded:
-                            self.heads_loaded = False
-                            self.load_unload_count += 1
-                        if stage.head_load and index == 0:
-                            self.heads_loaded = True
-                    self._publish_event(
-                        rpm,
-                        target_rpm=self.target_rpm if kind == "startup" else (0.0 if kind == "spindown" else self.low_rpm_rpm),
-                        seek_trigger=seek_trigger,
-                        seek_dist=28 if seek_trigger else 0,
-                        is_park=park,
-                        queue_depth=1,
-                        op_kind="metadata" if (is_cal or seek_trigger or park or stage.head_unload) else "data",
-                        is_cal=is_cal,
-                        is_spinup=kind == "startup" and stage.name in {"spinup", "rpm_recover", "spindle_unlock"},
-                        motion_duration_ms=1.6 if (seek_trigger or is_cal or park) else 0.0,
-                        settle_duration_ms=1.1 if (seek_trigger or is_cal or park) else 0.0,
-                    )
-                    self._sleep_ms(slice_ms)
-            self._finish_transition(cancel_event, kind, origin)
+            if kind == "startup":
+                completed = self._run_startup_trace(origin, stages, cancel_event)
+            elif kind in {"spindown", "slowdown"}:
+                completed = self._run_spindown_trace(kind, stages, cancel_event)
+            else:
+                raise ValueError(f"unknown transition {kind}")
+            if completed:
+                self._finish_transition(cancel_event, kind, origin)
+        except Exception as exc:
+            with self.lock:
+                if self.transition_cancel is cancel_event:
+                    self.transition_error = exc
         finally:
             with self.lock:
                 if self.transition_cancel is cancel_event:
@@ -772,7 +722,6 @@ class HDDLatencyModel:
             self._publish_event(
                 self.current_rpm,
                 target_rpm=self.target_rpm,
-                queue_depth=1,
                 op_kind="metadata",
                 is_spinup=self.transition_kind == "startup",
             )
@@ -825,15 +774,51 @@ class HDDLatencyModel:
         cache_state = remember_read(self.core_config, self._core_cache_state(), lba, blocks, self.clock.now())
         self._apply_cache_state(cache_state)
 
+    def _start_lookahead(self, lba: int, blocks: int, plan: CommandPlan) -> None:
+        """Only bytes already under the head are immediately resident."""
+        self._remember_read(lba, blocks)
+        span = self.read_cache.pop()
+        last = plan.steps[-1]
+        end = lba + blocks - 1
+        self.read_cache.append(CacheSpan(lba, end, span.expires_at))
+        limit = min(span.end_lba, last.zone.end_lba, last.lba - last.sector + last.zone.blocks_per_track - 1)
+        for fault, _ in self._read_faults(end + 1, limit - end, False, "data"):
+            limit = min(limit, fault - 1)
+        if limit > end:
+            block_s = self.ms_per_rotation / (1000.0 * last.zone.blocks_per_track)
+            self.lookahead = (CacheSpan(end + 1, limit, span.expires_at), end, self.clock.now(), block_s)
+
+    def _advance_lookahead(self, now: float) -> None:
+        if self.lookahead is None:
+            return
+        span, previous, start, block_s = self.lookahead
+        last = min(span.end_lba, span.start_lba - 1 + int(max(0.0, now - start) / block_s))
+        if last > previous and now <= span.expires_at:
+            if self.read_cache and self.read_cache[-1].end_lba == previous:
+                earlier = self.read_cache.pop()
+                self.read_cache.append(CacheSpan(earlier.start_lba, last, min(earlier.expires_at, span.expires_at)))
+            else:
+                self.read_cache.append(CacheSpan(previous + 1, last, span.expires_at))
+        self.lookahead = (span, last, start, block_s) if last < span.end_lba and now <= span.expires_at else None
+
+    def _in_progress_ms(self, lba: int, now: float) -> float | None:
+        if self.lookahead is None:
+            return None
+        span, last, start, block_s = self.lookahead
+        if lba != last + 1 or lba > span.end_lba or start > now:
+            return None
+        return ((now - start) % block_s) * 1000.0
+
     def note_cached_write(self, lba: int, size_bytes: int) -> None:
-        cache_state = remember_cached_write(
-            self.core_config,
-            self._core_cache_state(),
-            lba,
-            size_bytes,
-            self.clock.now(),
-        )
-        self._apply_cache_state(cache_state)
+        with self.lock:
+            cache_state = remember_cached_write(
+                self.core_config,
+                self._core_cache_state(),
+                lba,
+                size_bytes,
+                self.clock.now(),
+            )
+            self._apply_cache_state(cache_state)
 
     def _calculate_position_latency(
         self,
@@ -848,14 +833,42 @@ class HDDLatencyModel:
             now=self.clock.now(),
         )
 
+    def estimate_tags(self, queue: tuple[SchedulerRequest, ...]) -> dict[str, float]:
+        """Score the NCQ window against one snapshot of the platter and cache."""
+        with self.lock:
+            now = self.clock.now()
+            state = self._core_mechanical_state()
+            self._advance_lookahead(now)
+            costs: dict[str, float] = {}
+            for tag in queue:
+                lba = tag.lba
+                delay = self._command_overhead_for(tag.op_kind, 1)
+                if not tag.is_write and tag.op_kind == "data":
+                    blocks = max(1, math.ceil(tag.size / self.block_bytes))
+                    cached = self._cache_overlap_blocks(lba, blocks, now)
+                    if cached >= blocks:
+                        costs[tag.id] = 0.03
+                        continue
+                    if cached:
+                        delay += 0.05
+                        lba += cached
+                    if self._in_progress_ms(lba, now) is not None:
+                        costs[tag.id] = delay
+                        continue
+                start = max(now, self.background_busy_until) + delay / 1000.0
+                costs[tag.id] = delay + predict_access_ms(
+                    self.core_config, state, lba, start, writing=tag.is_write,
+                )
+            return costs
+
     def estimate_positioning_ms(self, target_lba: int, size_bytes: int = 4096) -> float:
         with self.lock:
             if target_lba < 0 or target_lba >= self.addressable_blocks:
                 raise ValueError(f"target LBA {target_lba} is outside the addressable range")
-            block_count = max(1, math.ceil(size_bytes / self.block_bytes))
-            block_count = min(block_count, self.addressable_blocks - target_lba)
-            total_ms, *_ = self._calculate_position_latency(target_lba, block_count)
-            return max(0.0, total_ms - self._transfer_ms_for_span(target_lba, block_count))
+            return predict_access_ms(
+                self.core_config, self._core_mechanical_state(), target_lba,
+                max(self.clock.now(), self.background_busy_until), writing=False,
+            )
 
     def _transfer_ms_for_span(self, start_lba: int, block_count: int) -> float:
         return transfer_ms_for_span(self.core_config, start_lba, block_count)
@@ -871,157 +884,74 @@ class HDDLatencyModel:
     ) -> list[float]:
         return allocate_stage_durations(total_ms, weights, minimums)
 
-    def _actuator_profile(
-        self,
-        *,
-        seek_distance: float,
-        queue_depth: int,
-        op_kind: str,
-        is_flush: bool,
-        is_cal: bool = False,
-        is_park: bool = False,
-        head_switch: bool = False,
-        is_sequential: bool = False,
-    ) -> tuple[float, float]:
-        stroke = min(max(seek_distance / max(self.total_cylinders, 1), 0.0), 1.0)
-        queue_scale = 1.0 + 0.05 * max(queue_depth - 1, 0)
-        if is_park:
-            return 2.6, 2.0
-        if is_cal:
-            return 1.4, 1.2
-        if seek_distance <= 0.0 and not head_switch:
-            return 0.0, 0.0
-
-        move_ms = self.track_to_track_ms + self.seek_curve_b * math.sqrt(max(seek_distance, 0.0)) + self.settle_ms
-        if head_switch and seek_distance <= 0.0:
-            move_ms = max(move_ms, self.head_switch_ms + self.settle_ms)
-        duration_ms = max(1.2, 0.55 * move_ms + 0.45 * self.settle_ms) * queue_scale
-        settle_ms = max(0.9, self.settle_ms * (3.4 if is_flush else 2.8))
-        if is_flush:
-            settle_ms *= 1.2
-        if is_sequential:
-            duration_ms *= 0.85
-        settle_ms += 0.6 * math.sqrt(max(stroke, 0.0))
-        return duration_ms, settle_ms
-
     def _publish_event(
-        self,
-        rpm: float,
-        *,
-        target_rpm: float | None = None,
-        seek_trigger: bool = False,
-        seek_dist: float = 0.0,
-        is_seq: bool = False,
-        is_park: bool = False,
-        is_cal: bool = False,
-        queue_depth: int = 1,
-        op_kind: str = "data",
-        is_flush: bool = False,
-        is_spinup: bool = False,
-        servo_mode: str | None = None,
-        motion_duration_ms: float = 0.0,
-        settle_duration_ms: float = 0.0,
-        size_bytes: int = 0,
-        block_count: int = 0,
-        extent_count: int = 0,
-        transfer_ms: float = 0.0,
-        directory_entry_count: int = 0,
-        fragmentation_score: int = 0,
-        track_delta: float | None = None,
-        target_track: float | None = None,
-        transfer_delay_ms: float = 0.0,
-        track_phase: float = 0.0,
+        self, rpm: float, *, target_rpm: float, op_kind: str, is_spinup: bool,
     ) -> None:
-        if servo_mode is None:
-            servo_mode = "track" if is_seq else None
-        if is_park:
-            servo_mode = "park"
-        elif seek_trigger:
-            servo_mode = "seek"
-        elif is_cal:
-            servo_mode = "calibration"
+        self.event_sink.publish_event(StorageEvent(
+            rpm=rpm, emitted_at=self.clock.now(), target_rpm=target_rpm, op_kind=op_kind,
+            is_spinup=is_spinup, power_state=self.power_state, heads_loaded=self.heads_loaded,
+            rpm_sampled=True, servo_mode="idle",
+        ))
 
-        transfer_activity = {
-            "metadata": 0.24,
-            "journal": 0.42,
-            "data": 0.60,
-            "writeback": 0.66,
-            "flush": 0.82,
-            "background": 0.28,
-        }.get(op_kind, 0.40)
-        if is_seq:
-            transfer_activity *= 1.10
-        if is_flush:
-            transfer_activity *= 1.14
-        transfer_activity *= 1.0 + 0.05 * max(queue_depth - 1, 0)
-
-        self.event_sink.publish_event(
-            StorageEvent(
-                rpm=rpm,
-                emitted_at=self.clock.now(),
-                target_rpm=rpm if target_rpm is None else target_rpm,
-                queue_depth=queue_depth,
-                op_kind=op_kind,
-                is_sequential=is_seq,
-                is_flush=is_flush,
-                is_spinup=is_spinup,
-                power_state=self.power_state,
-                heads_loaded=self.heads_loaded,
-                servo_mode=servo_mode,
-                track_delta=min(max(
-                    seek_dist / max(self.total_cylinders, 1) if track_delta is None else track_delta,
-                    -1.0,
-                ), 1.0),
-                transfer_activity=transfer_activity,
-                motion_duration_ms=motion_duration_ms,
-                settle_duration_ms=settle_duration_ms,
-                size_bytes=max(0, int(size_bytes)),
-                block_count=max(0, int(block_count)),
-                extent_count=max(0, int(extent_count)),
-                transfer_ms=max(0.0, float(transfer_ms)),
-                directory_entry_count=max(0, int(directory_entry_count)),
-                fragmentation_score=max(0, int(fragmentation_score)),
-                seek_distance=seek_dist,
-                target_track=target_track,
-                transfer_delay_ms=transfer_delay_ms,
-                track_phase=track_phase,
-            )
+    def _read_faults(
+        self, lba: int, blocks: int, is_write: bool, op_kind: str,
+    ) -> tuple[tuple[int, int], ...]:
+        if not self.enable_retry_recovery or is_write or op_kind not in {"data", "metadata"}:
+            return ()
+        return tuple(
+            (block, count) for block, count in self.weak_sectors.items() if lba <= block < lba + blocks
         )
 
     def _read_recovery_tail(
-        self,
-        lba: int,
-        block_count: int,
-        *,
-        is_write: bool,
-        op_kind: str,
-        queue_depth: int,
+        self, lba: int, block_count: int, *, is_write: bool, op_kind: str, queue_depth: int,
     ) -> tuple[float, int]:
-        if not self.enable_retry_recovery or is_write or op_kind in {"journal", "flush", "background", "writeback"}:
-            return 0.0, 0
-        if op_kind not in {"data", "metadata"}:
-            return 0.0, 0
+        retries = sum(count for _, count in self._read_faults(lba, block_count, is_write, op_kind))
+        return retries * self.ms_per_rotation, retries
 
-        signature = (
-            (lba * 1103515245)
-            + (block_count * 12345)
-            + (queue_depth * 97)
-            + int(self.target_rpm)
-        ) & 0x1FFF
-        if signature == 0:
-            retry_count = 3
-        elif signature in {1, 2}:
-            retry_count = 2
-        elif signature in {3, 4, 5, 6}:
-            retry_count = 1
-        else:
-            return 0.0, 0
+    def _publish_plan(
+        self, plan: CommandPlan, start: float, *, op_kind: str, size_bytes: int,
+        writing: bool = False, queue_depth: int = 1, flush: bool = False,
+        sequential: bool = True, extent_count: int = 0, directory_entry_count: int = 0,
+        fragmentation_score: int = 0,
+    ) -> None:
+        # One timestamp per contiguous media pass. A surface change or
+        # retry cannot be represented by a continuous transfer envelope.
+        stroke = max(self.total_cylinders - 1, 1)
+        for step in plan.steps:
+            servo = step.servo
+            offset = (step.lba - plan.steps[0].lba) * self.block_bytes
+            self.event_sink.publish_event(StorageEvent(
+                rpm=self.current_rpm, target_rpm=self.target_rpm,
+                emitted_at=start + step.start_ms * 0.001,
+                op_kind=op_kind, power_state=self.power_state, heads_loaded=self.heads_loaded,
+                is_flush=flush, queue_depth=queue_depth, is_sequential=sequential,
+                servo_mode="seek" if servo else "track",
+                track_delta=step.stroke, target_track=step.cyl / stroke,
+                seek_distance=abs(step.stroke) * stroke,
+                motion_duration_ms=step.motion_ms,
+                settle_duration_ms=max(0.0, step.acquire_ms - step.motion_ms),
+                servo_min_settle_ms=step.settle_ms, head_trim=step.head_trim,
+                transfer_activity=1.0, transfer_delay_ms=step.acquire_ms + step.wait_ms,
+                transfer_ms=step.transfer_ms, track_phase=step.sector / step.zone.blocks_per_track,
+                media_phase=step.phase, rotation_ms=step.wait_ms, media_lba=step.lba,
+                surface=step.head, writing=writing, retry_pass=step.attempt,
+                command_blocks=math.ceil(size_bytes / self.block_bytes),
+                command_offset_ms=step.start_ms,
+                block_count=step.count, size_bytes=min(size_bytes - offset, step.count * self.block_bytes),
+                extent_count=extent_count, directory_entry_count=directory_entry_count,
+                fragmentation_score=fragmentation_score,
+                peak_current_a=max(map(abs, servo.current_a)) if servo else 0.0,
+                coil_loss_j=servo.copper_loss_j if servo else 0.0,
+                position_error_nm=servo.final_error_nm if servo else 0.0,
+            ))
 
-        zone = self._zone_for_lba(lba)
-        zone_scale = self.zones[0].transfer_rate_mbps / max(zone.transfer_rate_mbps, 1e-6)
-        recovery_ms = retry_count * self.ms_per_rotation * (0.55 + 0.08 * zone_scale)
-        recovery_ms += 0.18 * retry_count + 0.05 * math.log2(block_count + 1)
-        return recovery_ms, retry_count
+    def _complete_plan(self, plan: CommandPlan, at: float, extra_ms: float = 0.0) -> None:
+        final = plan.steps[-1]
+        self.current_cyl = final.cyl
+        self.current_head = final.head
+        self.current_sector = (final.sector + final.count) % final.zone.blocks_per_track
+        self.position_updated_at = at
+        self.spindle_phase = (plan.final_phase + extra_ms / self.ms_per_rotation) % 1.0
 
     def _background_scan_step(self, now: float) -> None:
         if not self.enable_background_scan:
@@ -1044,43 +974,21 @@ class HDDLatencyModel:
                     self.background_scan_lba = 0
                     return
 
-                total_latency_ms, _target_cyl, target_head, _target_sector, distance, _zone = self._calculate_position_latency(
-                    scan_lba,
-                    block_count,
+                if now < self.background_busy_until:
+                    return
+                self._advance_lookahead(now)
+                self.lookahead = None
+                start = now + self._command_overhead_for("background", 1) / 1000
+                plan = plan_command(
+                    self.core_config, self._core_mechanical_state(), scan_lba, block_count, now=start,
                 )
-                total_latency_ms += self._command_overhead_for("background", 1)
-                seek_trigger = distance > 0 or target_head != self.current_head
-                motion_duration_ms, settle_duration_ms = self._actuator_profile(
-                    seek_distance=distance,
-                    queue_depth=1,
-                    op_kind="background",
-                    is_flush=False,
-                    head_switch=(target_head != self.current_head),
-                    is_sequential=(distance == 0),
-                )
-
-                final_lba = min(self.addressable_blocks - 1, scan_lba + block_count - 1)
-                final_cyl, final_head, final_sector, final_zone = self._lba_to_chs(final_lba)
-                self.current_cyl = final_cyl
-                self.current_head = final_head
-                self.current_sector = (final_sector + 1) % final_zone.blocks_per_track
-                self.position_updated_at = now
-                self.background_scan_lba = 0 if final_lba >= self.addressable_blocks - 1 else final_lba + 1
-                self.background_busy_until = max(self.background_busy_until, now + (total_latency_ms / 1000.0))
+                self.background_scan_lba = (scan_lba + block_count) % self.addressable_blocks
+                self.background_busy_until = start + plan.total_ms / 1000
+                self._complete_plan(plan, self.background_busy_until)
                 self.last_background_scan_time = now
-                current_rpm = self.current_rpm
-
-            self._publish_event(
-                current_rpm,
-                target_rpm=self.target_rpm,
-                seek_trigger=seek_trigger,
-                seek_dist=distance,
-                is_seq=distance == 0,
-                queue_depth=1,
-                op_kind="background",
-                motion_duration_ms=motion_duration_ms,
-                settle_duration_ms=settle_duration_ms,
-            )
+                self._publish_plan(
+                    plan, start, op_kind="background", size_bytes=block_count * self.block_bytes,
+                )
         finally:
             self.io_lock.release()
 
@@ -1105,13 +1013,26 @@ class HDDLatencyModel:
         if lba < 0 or lba >= self.addressable_blocks or block_count > self.addressable_blocks - lba:
             raise ValueError("physical access is outside the addressable range")
         requested_size_bytes = max(0, int(size_bytes))
+        requested_lba = lba
+        requested_blocks = block_count
         reported_extent_count = (
             max(1, int(extent_count))
             if op_kind in {"data", "writeback"}
             else max(0, int(extent_count))
         )
         with self.io_lock:
+            if op_kind == "flush":
+                # The scheduler drained earlier tags and the raw adapter
+                # commits its store. A standalone flush has no LBA payload.
+                with self.lock:
+                    self._check_available_locked()
+                    overhead = self._command_overhead_for("flush", queue_depth)
+                self._sleep_ms(overhead)
+                return OperationStats(total_ms=overhead, op_type="FLUSH")
             ready_info = self._wait_for_ready_poll()
+            # Startup and host polling overlap. With sleeping disabled, the
+            # number of real thread yields cannot define the spin-up time.
+            ready_wait_ms = max(ready_info.startup_ms, ready_info.ready_poll_ms)
             with self.lock:
                 now = self.clock.now()
                 cache_latency_ms = 0.0
@@ -1125,14 +1046,16 @@ class HDDLatencyModel:
                     maintenance_wait_ms = (self.background_busy_until - now) * 1000.0
                     self.background_busy_until = now
 
+                self._advance_lookahead(now)
                 if not is_write and op_kind == "data":
                     overlap = self._cache_overlap_blocks(lba, block_count, now)
                     if overlap >= block_count:
-                        self._sleep_ms(maintenance_wait_ms)
+                        self._sleep_ms(maintenance_wait_ms + 0.03)
                         # Controller RAM hits do not move heads or read media.
+                        self.last_read_end_lba = lba + block_count - 1
                         self.last_access_time = self.clock.now()
                         return OperationStats(
-                            total_ms=0.03 + ready_info.ready_poll_ms + maintenance_wait_ms,
+                            total_ms=0.03 + ready_wait_ms + maintenance_wait_ms,
                             cache_hit=True,
                             partial_hit=False,
                             cyl=self.current_cyl,
@@ -1153,92 +1076,67 @@ class HDDLatencyModel:
                         cache_latency_ms = 0.05
                         lba += overlap
                         block_count -= overlap
-                        size_bytes = block_count * self.block_bytes
+                        size_bytes -= overlap * self.block_bytes
 
-                total_latency_ms, target_cyl, target_head, _target_sector, distance, zone = self._calculate_position_latency(
-                    lba,
-                    block_count,
-                )
-                command_overhead_ms = self._command_overhead_for(op_kind, queue_depth)
-                flush_ms = self.flush_penalty_ms if (force_unit_access or op_kind == "flush") else 0.0
+                decode_ms = self._command_overhead_for(op_kind, 1) + cache_latency_ms
+                completion_ms = self._command_overhead_for(op_kind, queue_depth) - self._command_overhead_for(op_kind, 1)
                 recovery_ms, retry_count = self._read_recovery_tail(
-                    lba,
-                    block_count,
-                    is_write=is_write,
-                    op_kind=op_kind,
-                    queue_depth=queue_depth,
+                    lba, block_count, is_write=is_write, op_kind=op_kind, queue_depth=queue_depth,
                 )
-                total_latency_ms += (
-                    ready_info.ready_poll_ms
-                    + flush_ms
-                    + command_overhead_ms
-                    + cache_latency_ms
-                    + maintenance_wait_ms
-                    + recovery_ms
+                in_progress = None
+                if not is_write and op_kind == "data" and not retry_count and not maintenance_wait_ms:
+                    in_progress = self._in_progress_ms(lba, now)
+                self.lookahead = None
+                # Command processing can run concurrently with a speculative
+                # read already under the head. Never miss it by one revolution.
+                initial_ms = 0.0 if in_progress is not None else decode_ms
+                start = now + (maintenance_wait_ms + initial_ms) / 1000
+                plan = plan_command(
+                    self.core_config, self._core_mechanical_state(), lba, block_count,
+                    now=start, writing=is_write, in_progress_ms=in_progress,
+                    weak_sectors=self._read_faults(lba, block_count, is_write, op_kind),
                 )
-                seek_trigger = distance > 0 or target_head != self.current_head
-                transfer_ms = self._transfer_ms_for_span(lba, block_count)
-                is_sequential_access = op_kind in {"data", "writeback"} and (
-                    (op_kind == "data" and distance == 0 and not is_write)
+                completion_ms += max(0.0, decode_ms - initial_ms - plan.total_ms)
+                first = plan.steps[0]
+                total_latency_ms = (
+                    ready_wait_ms + maintenance_wait_ms + initial_ms
+                    + plan.total_ms + completion_ms
+                )
+                sequential = op_kind in {"data", "writeback"} and (
+                    (op_kind == "data" and first.stroke == 0 and not is_write)
                     or (block_count >= 16 and reported_extent_count <= 1)
                 )
-                motion_duration_ms, settle_duration_ms = self._actuator_profile(
-                    seek_distance=distance,
-                    queue_depth=queue_depth,
-                    op_kind=op_kind,
-                    is_flush=(force_unit_access or op_kind == "flush"),
-                    head_switch=(target_head != self.current_head),
-                    is_sequential=is_sequential_access,
+                self._publish_plan(
+                    plan, start, op_kind=op_kind, size_bytes=size_bytes, writing=is_write,
+                    queue_depth=queue_depth, flush=force_unit_access,
+                    sequential=sequential, extent_count=reported_extent_count,
+                    directory_entry_count=directory_entry_count, fragmentation_score=fragmentation_score,
                 )
 
-                self._publish_event(
-                    self.current_rpm,
-                    seek_trigger=seek_trigger,
-                    seek_dist=distance,
-                    is_seq=is_sequential_access,
-                    queue_depth=queue_depth,
-                    op_kind=op_kind,
-                    is_flush=(force_unit_access or op_kind == "flush"),
-                    is_spinup=False,
-                    motion_duration_ms=motion_duration_ms,
-                    settle_duration_ms=settle_duration_ms,
-                    target_rpm=self.target_rpm,
-                    size_bytes=size_bytes,
-                    block_count=block_count,
-                    extent_count=reported_extent_count,
-                    transfer_ms=transfer_ms,
-                    directory_entry_count=directory_entry_count,
-                    fragmentation_score=fragmentation_score,
-                    track_delta=(target_cyl - self.current_cyl) / max(self.total_cylinders - 1, 1),
-                    target_track=target_cyl / max(self.total_cylinders - 1, 1),
-                    transfer_delay_ms=max(0.0, total_latency_ms - ready_info.ready_poll_ms - transfer_ms),
-                    track_phase=_target_sector / zone.blocks_per_track,
-                )
-
-            self._sleep_ms(total_latency_ms - ready_info.ready_poll_ms)
+            # Charge the simulated interval once, including controller computation.
+            # A zero scale delegates advancement to the caller's deterministic clock.
+            if self.latency_scale > 0:
+                spent_ms = max(0.0, self.clock.now() - now) * 1000 / self.latency_scale
+                self._sleep_ms(max(0.0, total_latency_ms - ready_wait_ms - spent_ms))
 
             with self.lock:
-                final_lba = min(self.addressable_blocks - 1, lba + max(block_count - 1, 0))
-                final_cyl, final_head, final_sector, final_zone = self._lba_to_chs(final_lba)
-                self.current_cyl = final_cyl
-                self.current_head = final_head
-                self.current_sector = (final_sector + 1) % final_zone.blocks_per_track
                 self.last_access_time = self.clock.now()
-                self.position_updated_at = self.last_access_time
+                self._complete_plan(plan, self.last_access_time, completion_ms)
                 self.power_state = "active"
-
                 if not is_write and op_kind == "data":
-                    self._remember_read(lba, block_count)
+                    # The cache predictor observes host requests. A partial
+                    # hit must not turn a sequential request into a random one.
+                    self._start_lookahead(requested_lba, requested_blocks, plan)
                 else:
                     self.last_read_end_lba = -1
 
                 return OperationStats(
                     total_ms=total_latency_ms,
-                    cyl=target_cyl,
-                    head=target_head,
+                    cyl=first.cyl,
+                    head=first.head,
                     cache_hit=cache_hit,
                     partial_hit=partial_hit,
-                    transfer_rate_mbps=zone.transfer_rate_mbps,
+                    transfer_rate_mbps=first.zone.transfer_rate_mbps,
                     startup_ms=ready_info.startup_ms,
                     startup_origin=ready_info.startup_origin,
                     ready_poll_ms=ready_info.ready_poll_ms,
@@ -1246,10 +1144,14 @@ class HDDLatencyModel:
                     retry_count=retry_count,
                     recovery_ms=recovery_ms,
                     maintenance_wait_ms=maintenance_wait_ms,
-                    size_bytes=size_bytes,
-                    block_count=block_count,
+                    size_bytes=requested_size_bytes,
+                    block_count=math.ceil(requested_size_bytes / self.block_bytes),
                     extent_count=reported_extent_count,
-                    transfer_ms=transfer_ms,
+                    transfer_ms=sum(step.transfer_ms for step in plan.steps),
+                    servo_ms=sum(step.acquire_ms for step in plan.steps),
+                    rotation_ms=sum(step.wait_ms for step in plan.steps),
+                    media_passes=len(plan.steps),
+                    coil_loss_j=sum(step.servo.copper_loss_j for step in plan.steps if step.servo),
                     directory_entry_count=directory_entry_count,
                     fragmentation_score=fragmentation_score,
                 )
@@ -1262,7 +1164,7 @@ class HDDLatencyModel:
         try:
             decision = BackgroundDecision(rpm=0.0)
             with self.lock:
-                if not self.running:
+                if not self.running or self.clock.now() < self.background_busy_until:
                     return
                 decision = background_decision(
                     self.core_config,
@@ -1283,21 +1185,10 @@ class HDDLatencyModel:
                 if decision.next_idle_calibration_time is not None:
                     self.last_idle_calibration_time = decision.next_idle_calibration_time
 
-            if decision.park:
-                self._publish_event(
-                    decision.rpm,
-                    target_rpm=decision.rpm,
-                    is_park=True,
-                    motion_duration_ms=2.4,
-                    settle_duration_ms=1.8,
-                )
-            elif decision.calibrate:
-                self._publish_event(
-                    decision.rpm,
-                    is_cal=True,
-                    motion_duration_ms=1.2,
-                    settle_duration_ms=1.0,
-                )
+                if decision.park:
+                    self._maintenance_motion("park", 0.0, decision.rpm)
+                elif decision.calibrate:
+                    self._maintenance_motion("calibration", 1.0, decision.rpm)
             if decision.should_low_rpm:
                 self.begin_async_low_rpm()
             if decision.should_spindown:

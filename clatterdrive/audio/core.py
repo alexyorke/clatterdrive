@@ -11,6 +11,7 @@ from scipy.signal import lfilter
 
 from .commands import AudioCommand, command_from_event
 from .calibration import resolve_drive_modal_calibration
+from ..servo import ServoTrace, VCM
 from . import physics
 from ..profiles import AcousticProfile, DriveProfile
 from ..storage_events import StorageEvent
@@ -46,6 +47,7 @@ class AudioModeBank:
     spindle_harmonics: tuple[int, ...]
     spindle_weights: FloatArray
     direct_gain: float
+    running_gain: float
     platter_gain: float
     cover_gain: float
     actuator_gain: float
@@ -67,12 +69,15 @@ class PlantState:
     actuator_pos: float = 0.52
     actuator_vel: float = 0.0
     actuator_torque: float = 0.0
-    servo_integrator: float = 0.0
-    servo_wedge_timer_s: float = 0.0
+    motor_reaction: float = 0.0
+    running_mix: float = 1.0
+    ramp_frames: int = 0
+    ramp_omega: float | None = None
     boundary_timer_s: float = 0.0
     windage_low_state: float = 0.0
     windage_high_state: float = 0.0
     bearing_state: float = 0.0
+    coil_state: float = 0.0
     wedge_fast_state: float = 0.0
     wedge_slow_state: float = 0.0
     contact_fast_state: float = 0.0
@@ -120,12 +125,16 @@ class SupervisorState:
     repetition_pressure: float = 0.0
     repetition_variant: float = 0.0
     physical_telemetry: bool = False
+    media_pass: bool = False
+    servo_trace: ServoTrace | None = None
+    reaction_gain: float = 0.0
 
 
 @dataclass
 class AudioRenderState:
     fs: int
     sample_clock: int = 0
+    deferred_events: list[ScheduledEvent] = field(default_factory=list)
     plant: PlantState = field(default_factory=PlantState)
     supervisor: SupervisorState = field(default_factory=SupervisorState)
     output_lowpass_state: float = 0.0
@@ -285,6 +294,9 @@ def build_mode_bank(
         spindle_harmonics=drive_profile.spindle_harmonics,
         spindle_weights=spindle_weights,
         direct_gain=acoustic_profile.direct_gain * acoustic_profile.output_gain,
+        # Equalize the running paths after replacing the rectified servo
+        # signal. Keep the separate startup reference calibration intact.
+        running_gain=acoustic_profile.running_gain,
         platter_gain=acoustic_profile.platter_gain,
         cover_gain=acoustic_profile.cover_gain,
         actuator_gain=acoustic_profile.actuator_gain,
@@ -331,29 +343,21 @@ def reinitialize_mode_state(
     mode_bank: AudioModeBank,
     acoustic_profile: AcousticProfile,
 ) -> AudioRenderState:
-    fresh = initialize_render_state(state.fs, mode_bank, acoustic_profile)
-    fresh.sample_clock = state.sample_clock
-    fresh.output_lowpass_state = state.output_lowpass_state
-    fresh.output_highpass_state = state.output_highpass_state
-    fresh.output_highpass_prev_input = state.output_highpass_prev_input
-    fresh.plant.spindle_phase = state.plant.spindle_phase
-    fresh.plant.spindle_omega = state.plant.spindle_omega
-    fresh.plant.motor_drive = state.plant.motor_drive
-    fresh.plant.actuator_pos = state.plant.actuator_pos
-    fresh.plant.actuator_vel = state.plant.actuator_vel
-    fresh.plant.actuator_torque = state.plant.actuator_torque
-    fresh.plant.servo_integrator = state.plant.servo_integrator
-    fresh.plant.servo_wedge_timer_s = state.plant.servo_wedge_timer_s
-    fresh.plant.boundary_timer_s = state.plant.boundary_timer_s
-    fresh.plant.windage_low_state = state.plant.windage_low_state
-    fresh.plant.windage_high_state = state.plant.windage_high_state
-    fresh.plant.bearing_state = state.plant.bearing_state
-    fresh.plant.wedge_fast_state = state.plant.wedge_fast_state
-    fresh.plant.wedge_slow_state = state.plant.wedge_slow_state
-    fresh.plant.contact_fast_state = state.plant.contact_fast_state
-    fresh.plant.contact_slow_state = state.plant.contact_slow_state
-    fresh.supervisor = replace(state.supervisor)
-    return fresh
+    # Only the resonator coordinates depend on modal bank dimensions. Keep
+    # every other dynamic state, including in-flight motion and pending events.
+    modes = initialize_render_state(state.fs, mode_bank, acoustic_profile).plant
+    plant = replace(
+        state.plant,
+        base_disp=modes.base_disp, base_vel=modes.base_vel,
+        cover_disp=modes.cover_disp, cover_vel=modes.cover_vel,
+        actuator_disp=modes.actuator_disp, actuator_vel_modes=modes.actuator_vel_modes,
+        enclosure_disp=modes.enclosure_disp, enclosure_vel=modes.enclosure_vel,
+        desk_disp=modes.desk_disp, desk_vel=modes.desk_vel,
+    )
+    return replace(
+        state, plant=plant, supervisor=replace(state.supervisor),
+        deferred_events=state.deferred_events.copy(),
+    )
 
 
 def _empty_trace() -> AudioDiagnosticTrace:
@@ -372,30 +376,16 @@ def concatenate_diagnostic_traces(traces: Sequence[AudioDiagnosticTrace]) -> Aud
     )
 
 
-def _command_frequency(drive_profile: DriveProfile, supervisor: SupervisorState) -> float:
-    if supervisor.servo_mode in {"seek", "settle"}:
-        return 92.0
-    if supervisor.servo_mode == "park":
-        return 84.0
-    if supervisor.is_sequential and supervisor.transfer_activity > 0.2:
-        return 76.0
-    return 44.0
-
-
 def _startup_active(
     plant: PlantState,
     supervisor: SupervisorState,
     target_omega: float,
 ) -> bool:
-    if target_omega <= EPS:
+    if target_omega <= EPS or supervisor.heads_loaded:
         return False
     if supervisor.power_state == "starting":
         return True
-    return (
-        not supervisor.heads_loaded
-        and supervisor.servo_mode == "idle"
-        and plant.spindle_omega < target_omega * 0.992
-    )
+    return supervisor.servo_mode == "idle" and plant.spindle_omega < target_omega * 0.992
 
 
 def _apply_command(
@@ -407,17 +397,18 @@ def _apply_command(
     supervisor = state.supervisor
     previous_heads_loaded = supervisor.heads_loaded
     previous_power_state = supervisor.power_state
+    first_event = supervisor.last_event_emitted_at < 0.0
     previous_track = supervisor.target_track
-    if command.target_track is not None and not supervisor.physical_telemetry:
-        # Align the first physical event with its reported source position.
-        # Legacy demos start at mid-stroke; a real LBA trace need not.
+    if command.target_track is not None:
+        # A transfer can cross cylinders. The next seek starts from its
+        # reported source, not necessarily from the previous initial LBA.
         previous_track = _clamp(command.target_track - command.track_delta, 0.0, 1.0)
         plant.actuator_pos = previous_track
         plant.actuator_vel = 0.0
     emitted_gap_s = (
         command.emitted_at - supervisor.last_event_emitted_at
-        if supervisor.last_event_emitted_at >= 0.0
-        else 999.0
+        if not first_event
+        else math.inf
     )
     repeated_pattern = (
         command.event_signature == supervisor.last_event_signature
@@ -434,11 +425,38 @@ def _apply_command(
     supervisor.last_event_signature = command.event_signature
     supervisor.last_event_emitted_at = command.emitted_at
     supervisor.target_rpm = max(float(command.target_rpm), 0.0)
+    # The storage model has already integrated a speed trace. Interpolate
+    # its samples with continuous phase instead of applying a second ramp.
+    if command.sampled_rpm is not None:
+        if first_event and command.power_state in {"spinning_down", "slowing_to_low_rpm"}:
+            # Joining an already-running drive must not create a full-speed
+            # acceleration pulse at the start of a coast-down trace.
+            plant.spindle_omega = command.sampled_rpm * TAU / 60.0
+        plant.ramp_omega = command.sampled_rpm * TAU / 60.0
+        plant.ramp_frames = max(1, round(state.fs * _clamp(emitted_gap_s, 0.003, 0.010)))
+    else:
+        plant.ramp_omega = None
+        plant.ramp_frames = 0
+        plant.motor_reaction = 0.0
     supervisor.power_state = command.power_state
+    if command.sampled_rpm is not None and command.heads_loaded and command.power_state == "starting":
+        supervisor.power_state = "active"
+    elif command.is_spinup and previous_power_state != "starting":
+        supervisor.startup_elapsed_s = 0.0
+
+    if command.sampled_rpm is not None and command.servo_mode == "idle" and (
+        supervisor.load_state == "parking"
+        or (command.heads_loaded and previous_heads_loaded and supervisor.servo_mode in {"seek", "calibration", "settle"})
+    ):
+        # Speed samples arrive more frequently than a full seek or unload.
+        return state
     supervisor.queue_depth = max(1, int(command.queue_depth))
     supervisor.op_kind = command.op_kind
     supervisor.physical_telemetry = command.target_track is not None
-    if supervisor.physical_telemetry:
+    supervisor.media_pass = command.media_pass
+    supervisor.servo_trace = command.servo_trace
+    supervisor.reaction_gain = drive_profile.reaction_gain
+    if supervisor.physical_telemetry or command.sampled_rpm is not None:
         supervisor.repetition_pressure = 0.0
         supervisor.repetition_variant = 0.0
     supervisor.transfer_activity = float(command.transfer_activity) * (
@@ -463,26 +481,25 @@ def _apply_command(
     supervisor.is_flush = bool(command.is_flush)
     supervisor.maintenance_activity = 0.55 if command.maintenance else 0.0
     supervisor.retry_activity = 0.70 if command.retry else 0.0
-    supervisor.heads_loaded = bool(command.heads_loaded)
+    supervisor.heads_loaded = bool(
+        command.heads_loaded and supervisor.power_state not in {"standby", "starting"}
+        and command.servo_mode != "park"
+    )
     supervisor.load_state = "loaded" if supervisor.heads_loaded else "parked"
-    if not previous_heads_loaded and supervisor.heads_loaded:
-        supervisor.contact_impulse += physics.head_load_contact_force(previous_heads_loaded, supervisor.heads_loaded)
-        supervisor.load_state = "loading"
-    if command.is_spinup:
-        supervisor.power_state = "starting"
-        if previous_power_state != "starting":
-            supervisor.startup_elapsed_s = 0.0
-        supervisor.heads_loaded = False
-        supervisor.load_state = "parked"
-    elif supervisor.power_state == "active" and supervisor.target_rpm > 0.0:
-        target_omega = supervisor.target_rpm * TAU / 60.0
-        plant.spindle_omega = max(plant.spindle_omega, target_omega)
+    if not supervisor.heads_loaded or command.sampled_rpm is not None:
+        supervisor.transfer_activity = 0.0
+        supervisor.transfer_remaining_s = 0.0
+        supervisor.transfer_delay_s = 0.0
+    if not previous_heads_loaded and supervisor.heads_loaded and not first_event:
+        supervisor.contact_impulse += physics.head_load_contact_force(False, True)
+    if command.sampled_rpm is None and supervisor.power_state == "active" and supervisor.target_rpm > 0.0:
+        plant.spindle_omega = supervisor.target_rpm * TAU / 60.0
     if supervisor.power_state == "standby":
         supervisor.target_rpm = 0.0
-        supervisor.heads_loaded = False
-        supervisor.load_state = "parked"
 
     servo_mode = command.servo_mode or "idle"
+    if not supervisor.heads_loaded and servo_mode != "park":
+        servo_mode = "idle"
     supervisor.servo_mode = servo_mode
     media_event_forces = physics.head_media_event_forces(
         op_kind=command.op_kind,
@@ -491,11 +508,20 @@ def _apply_command(
         repetition_pressure=supervisor.repetition_pressure,
         repetition_variant=supervisor.repetition_variant,
     )
-    if not supervisor.physical_telemetry:
+    if not supervisor.physical_telemetry and supervisor.heads_loaded:
         supervisor.wedge_impulse += media_event_forces.wedge
     supervisor.contact_impulse += media_event_forces.contact
 
-    if servo_mode == "park":
+    if command.servo_trace is not None and command.target_track is not None:
+        supervisor.seek_origin = plant.actuator_pos
+        supervisor.target_track = command.target_track
+        supervisor.seek_duration_s = command.servo_trace.duration_ms * 0.001
+        supervisor.seek_elapsed_s = 0.0
+        supervisor.settle_remaining_s = 0.0
+        if servo_mode == "park":
+            supervisor.load_state = "parking"
+            supervisor.heads_loaded = False
+    elif servo_mode == "park":
         supervisor.seek_origin = plant.actuator_pos
         supervisor.target_track = 0.04
         supervisor.seek_duration_s = max(command.motion_duration_s, 0.024)
@@ -512,15 +538,25 @@ def _apply_command(
         supervisor.seek_elapsed_s = 0.0
         supervisor.settle_remaining_s = max(command.settle_duration_s, 0.006)
         supervisor.wedge_impulse += physics.actuator_latch_event_force(servo_mode)
+    elif servo_mode in {"seek", "track"} and command.target_track is not None:
+        supervisor.seek_origin = plant.actuator_pos
+        supervisor.target_track = _clamp(command.target_track, 0.0, 1.0)
+        supervisor.seek_duration_s = command.motion_duration_s
+        supervisor.seek_elapsed_s = 0.0
+        supervisor.settle_remaining_s = command.settle_duration_s
+        if servo_mode == "seek" and command.track_delta == 0.0 and command.motion_duration_s > 0.0:
+            # A head switch incurs a fine positioning correction, no radial flight.
+            supervisor.wedge_impulse += 0.20 * drive_profile.boundary_excitation_gain
     elif servo_mode in {"seek", "track"}:
         delta = command.track_delta
-        if abs(delta) < 0.015 and servo_mode == "seek" and not supervisor.physical_telemetry:
+        if abs(delta) < 0.015 and servo_mode == "seek" and command.sampled_rpm is None:
             delta = math.copysign(0.06, delta if delta != 0.0 else 1.0)
         if supervisor.repetition_pressure > 0.0 and command.op_kind in {"data", "writeback", "metadata"}:
             delta += 0.020 * supervisor.repetition_pressure * supervisor.repetition_variant
+        # Unsigned legacy seek distances must not pin the arm to an end stop.
+        if previous_track + delta > 0.96:
+            delta = -delta
         target = _clamp(previous_track + delta, 0.04, 0.96)
-        if command.target_track is not None:
-            target = _clamp(command.target_track, 0.0, 1.0)
         supervisor.seek_origin = plant.actuator_pos
         supervisor.target_track = target
         seek_duration_s = max(
@@ -533,9 +569,6 @@ def _apply_command(
         settle_duration_s = max(command.settle_duration_s, 0.004 if servo_mode == "track" else 0.009)
         settle_duration_s *= 1.0 + 0.14 * supervisor.repetition_pressure * max(0.0, -supervisor.repetition_variant)
         supervisor.settle_remaining_s = settle_duration_s
-        if supervisor.physical_telemetry:
-            supervisor.seek_duration_s = command.motion_duration_s
-            supervisor.settle_remaining_s = command.settle_duration_s
     else:
         supervisor.target_track = command.target_track if command.target_track is not None else previous_track
         supervisor.seek_origin = plant.actuator_pos
@@ -543,7 +576,6 @@ def _apply_command(
         supervisor.seek_elapsed_s = 0.0
         supervisor.settle_remaining_s = max(command.settle_duration_s, 0.0)
 
-    plant.servo_wedge_timer_s = 0.0
     return state
 
 
@@ -554,18 +586,58 @@ def apply_event(
     drive_profile: DriveProfile,
     start_frame: int = 0,
 ) -> AudioRenderState:
-    del mode_bank, start_frame
+    del mode_bank
+    if start_frame > 0:
+        state.deferred_events.append((event, int(start_frame)))
+        return state
     command = command_from_event(event)
     return _apply_command(state, command, drive_profile)
 
 
-def _sample_seek_reference(supervisor: SupervisorState) -> tuple[float, float]:
-    return physics.seek_reference(
-        supervisor.seek_origin,
-        supervisor.target_track,
-        supervisor.seek_elapsed_s,
-        supervisor.seek_duration_s,
-    )
+def _advance_actuator(plant: PlantState, supervisor: SupervisorState, dt: float) -> None:
+    if supervisor.seek_elapsed_s < supervisor.seek_duration_s:
+        supervisor.seek_elapsed_s = min(supervisor.seek_duration_s, supervisor.seek_elapsed_s + dt)
+        trace = supervisor.servo_trace
+        if trace is not None:
+            # Resample controller telemetry without quantizing motion to PCM.
+            tick = supervisor.seek_elapsed_s / trace.tick_s
+            left = min(int(tick), len(trace.position) - 2)
+            fraction = min(1.0, tick - left)
+            plant.actuator_pos = supervisor.seek_origin + (
+                (1.0 - fraction) * trace.position[left] + fraction * trace.position[left + 1]
+            )
+            plant.actuator_vel = (1.0 - fraction) * trace.velocity[left] + fraction * trace.velocity[left + 1]
+            current = (1.0 - fraction) * trace.current_a[left] + fraction * trace.current_a[left + 1]
+            torque = VCM.torque_nm_a * current
+        else:
+            plant.actuator_pos, plant.actuator_vel, torque = physics.seek_motion(
+                supervisor.seek_origin, supervisor.target_track,
+                supervisor.seek_elapsed_s, supervisor.seek_duration_s,
+            )
+    else:
+        torque = 0.0
+        plant.actuator_vel = 0.0
+        plant.actuator_pos = supervisor.target_track
+        if supervisor.servo_mode in {"seek", "park", "calibration"}:
+            supervisor.servo_mode = "settle"
+        if supervisor.servo_mode == "settle":
+            supervisor.settle_remaining_s = max(0.0, supervisor.settle_remaining_s - dt)
+            if supervisor.settle_remaining_s <= 0.0:
+                supervisor.servo_mode = "idle"
+                if supervisor.load_state == "parking":
+                    supervisor.load_state = "parked"
+                    supervisor.contact_impulse += physics.park_stop_contact_force()
+                elif supervisor.is_sequential and supervisor.transfer_activity > 0.2:
+                    supervisor.servo_mode = "track"
+    if torque != plant.actuator_torque:
+        if supervisor.servo_trace is not None:
+            # Reaction torque from the stator couples through the mount.
+            supervisor.wedge_impulse += (torque - plant.actuator_torque) * supervisor.reaction_gain
+        else:
+            supervisor.wedge_impulse += physics.voice_coil_force_transfer(
+                torque - plant.actuator_torque, supervisor.servo_mode,
+            )
+        plant.actuator_torque = torque
 
 
 def _step_modal_bank(
@@ -640,7 +712,7 @@ def _batch_sources(
     bearing_raw: FloatArray, windage_raw: FloatArray,
 ) -> FloatArray:
     """Batch feed-forward noise/rotor radiation; scalar diagnostics are the oracle."""
-    torque, wedge, contact, velocity, transfer, directory, fragmentation, ramp, phase, rpm, startup = mechanics
+    torque, wedge, contact, coil, transfer, directory, fragmentation, ramp, phase, rpm, startup, rotor_gain = mechanics
     active = startup.astype(bool)
     plant = state.plant
     windage = np.empty_like(rpm)
@@ -670,17 +742,32 @@ def _batch_sources(
         windage[left:right] = (low-high) * flow_gain * drive.windage_gain
         bearing[left:right] = vibration * bearing_gain * drive.bearing_gain
     tone = np.zeros_like(rpm)
+    # The rotating assembly amplitude-modulates the turbulent airflow.
+    # A higher motor order follows shaft angle, with a small bearing ripple.
+    windage *= np.where(active, 1.0, 2.6 + 0.36 * np.sin(phase))
     offsets = np.linspace(0.15, 1.4, len(bank.spindle_harmonics))
     for harmonic, weight, offset in zip(bank.spindle_harmonics, bank.spindle_weights, offsets, strict=True):
         runout = np.where(active, rpm ** (0.55 * max(harmonic - 1, 0)), 1.0)
         tone += weight * runout * np.sin(phase * harmonic + offset)
+    winding = drive.startup_winding_gain * np.maximum(0.0, 1.0 - rpm) * (
+        np.sin(6 * phase) + 0.35 * np.sin(12 * phase)
+    )
+    tone = np.where(active, tone + winding, drive.platter_gain_scale * (
+        tone + 0.045 * np.sin(6 * phase + 120 * bearing)
+        + 0.026 * np.sin(12 * phase + 240 * bearing)
+    ))
+    if plant.ramp_omega is not None and state.supervisor.power_state == "starting":
+        tone += winding
     tone *= np.minimum(rpm, 1.0) * np.where(active, 0.005 + 0.018 * rpm**2, 0.012 + 0.040 * rpm**2) * bank.platter_gain
+    tone *= rotor_gain
+    windage *= rotor_gain
+    bearing *= rotor_gain
     flow = drive.startup_windage_structure_scale * windage
     base = np.where(active, 1.55*torque + 0.14*tone*ramp + 0.06*bearing + 0.03*flow,
-                    0.58*torque + 0.56*wedge + 0.42*contact + 0.16*bearing)
+                    0.58*torque + 0.36*wedge + 0.42*contact + 0.16*bearing + 0.10*tone)
     cover = np.where(active, 0.44*torque + 0.08*tone*ramp + 0.03*flow + 0.02*bearing,
                      0.24*torque + 0.34*wedge + 0.20*contact + 0.14*windage)
-    actuator = np.where(active, 0.0, 0.24*wedge + 0.18*np.abs(velocity) + 0.10*contact
+    actuator = np.where(active, 0.0, 0.24*wedge + coil + 0.10*contact
                          + 0.06*transfer + 0.045*directory + 0.055*fragmentation)
     enclosure = acoustic.enclosure_coupling * np.where(active, 0.52*base + 0.22*cover, 0.30*base + 0.20*cover)
     enclosure += acoustic.internal_air_coupling * np.where(active, 0.04*flow + 0.04*tone, 0.14*windage + 0.08*tone)
@@ -721,7 +808,7 @@ def _finish_acoustic_block(
         bank.direct_gain * (0.18 * tone + 0.22 * windage + 0.12 * bearing)
         + 0.12 * bank.cover_gain * cover + 0.22 * bank.actuator_gain * actuator,
     )
-    mixed = airborne + structure
+    mixed = (airborne + structure) * np.where(active, 1.0, bank.running_gain)
     hp_decay = 1.0 - bank.final_highpass_alpha
     highpass, _ = lfilter(
         [1.0, -1.0], [1.0, -hp_decay], mixed,
@@ -754,7 +841,7 @@ def _render_segment_internal(
 
     dt = 1.0 / state.fs
     samples = np.zeros(frames, dtype=np.float64)
-    acoustic_inputs = np.empty((11, frames), dtype=np.float64) if not with_diagnostics else None
+    acoustic_inputs = np.empty((12, frames), dtype=np.float64) if not with_diagnostics else None
     diagnostics = _empty_trace()
     if with_diagnostics:
         diagnostics = AudioDiagnosticTrace(
@@ -788,14 +875,35 @@ def _render_segment_internal(
     harmonic_phases = np.linspace(0.15, 1.4, len(mode_bank.spindle_harmonics), dtype=np.float64)
     # Legacy decay constants were calibrated at 44.1 kHz.
     decays = {value: value ** (44100.0 / state.fs) for value in (
-        0.992, 0.990, 0.9991, 0.9988, 0.9990, 0.9992, 0.96, 0.95,
+        0.9991, 0.9988, 0.9990, 0.9992, 0.96, 0.95,
     )}
     nominal_omega = drive_profile.rpm * TAU / 60.0
+    coil_alpha = _one_pole_alpha(1800.0, state.fs)
+    reaction_alpha = 1.0 - math.exp(-dt / 0.016)
+    run_alpha = 1.0 - math.exp(-dt / 0.080)
+    # Match the fundamental across the switch from the startup response to
+    # the running response, then bring in windage and the higher motor orders.
+    running_level = 0.18 * 0.052 * mode_bank.running_gain * drive_profile.platter_gain_scale
+    initial_gain = min(1.0, (0.16 * 0.023) / max(running_level, EPS))
     drive_alphas = {False: 1.0 - math.exp(-dt / 0.08), True: 1.0 - math.exp(-dt / 0.22)}
 
     for index in range(frames):
         target_omega = supervisor.target_rpm * TAU / 60.0
-        if not with_diagnostics and plant.spindle_omega == target_omega:
+        if plant.ramp_omega is not None:
+            previous = plant.spindle_omega
+            if plant.ramp_frames > 0:
+                plant.spindle_omega += (plant.ramp_omega - previous) / plant.ramp_frames
+                plant.ramp_frames -= 1
+            plant.spindle_phase = (plant.spindle_phase + 0.5 * (plant.spindle_omega + previous) * dt) % TAU
+            rpm_norm = _clamp(plant.spindle_omega / nominal_omega, 0.0, 1.35)
+            drive_target = _clamp(1.0 - rpm_norm, 0.0, 1.0) if target_omega > previous else 0.0
+            plant.motor_drive += (drive_target - plant.motor_drive) * drive_alphas[supervisor.power_state == "starting"]
+            # A sampled derivative is noisy at irregular trace boundaries.
+            # Smooth only the chassis reaction, never the integrated phase.
+            reaction = drive_profile.spindle_inertia_scale * (plant.spindle_omega - previous) / dt
+            plant.motor_reaction += (reaction - plant.motor_reaction) * reaction_alpha
+            motor_reaction = plant.motor_reaction
+        elif not with_diagnostics and plant.spindle_omega == target_omega:
             # Exact equilibrium, not an epsilon snap: motor and drag cancel.
             plant.motor_drive += -plant.motor_drive * drive_alphas[supervisor.power_state == "starting"]
             plant.spindle_phase = (plant.spindle_phase + target_omega * dt) % TAU
@@ -814,47 +922,29 @@ def _render_segment_internal(
             plant.spindle_phase = (plant.spindle_phase + spindle_step.phase_increment) % TAU
             rpm_norm = spindle_step.rpm_norm
             motor_reaction = spindle_step.motor_reaction
-        startup_active = _startup_active(plant, supervisor, target_omega)
+        # With real controller telemetry the same rotor, bearings and airflow
+        # persist through head load. A standalone target-only command retains
+        # the separately calibrated startup model.
+        startup_active = plant.ramp_omega is None and _startup_active(plant, supervisor, target_omega)
         if startup_active and target_omega > 0.0 and plant.spindle_omega >= target_omega * 0.992:
             supervisor.power_state = "active"
             startup_active = False
         if startup_active:
-            supervisor.startup_elapsed_s += dt
+            plant.running_mix = 0.0
+            rotor_gain = 1.0
+            if plant.ramp_omega != 0.0:
+                supervisor.startup_elapsed_s += dt
         else:
+            plant.running_mix += run_alpha * (1.0 - plant.running_mix)
+            rotor_gain = initial_gain + (1.0 - initial_gain) * plant.running_mix
             supervisor.startup_elapsed_s = 0.0
 
         if startup_active:
-            desired_pos = plant.actuator_pos
-            desired_vel = 0.0
-            supervisor.seek_duration_s = 0.0
-            supervisor.seek_elapsed_s = 0.0
-            supervisor.settle_remaining_s = 0.0
-            supervisor.servo_mode = "idle"
-            plant.servo_wedge_timer_s = 0.0
+            plant.actuator_vel = 0.0
+            plant.actuator_torque = 0.0
             plant.boundary_timer_s = 0.0
-            plant.servo_integrator *= decays[0.992]
-            plant.actuator_torque *= decays[0.990]
         else:
-            if supervisor.seek_duration_s > 0.0 and supervisor.seek_elapsed_s < supervisor.seek_duration_s:
-                desired_pos, desired_vel = _sample_seek_reference(supervisor)
-                supervisor.seek_elapsed_s += dt
-            else:
-                desired_pos = supervisor.target_track
-                desired_vel = 0.0
-                if supervisor.servo_mode in {"seek", "park", "calibration"}:
-                    supervisor.servo_mode = "settle"
-
-            if supervisor.servo_mode == "settle":
-                supervisor.settle_remaining_s = max(0.0, supervisor.settle_remaining_s - dt)
-                if supervisor.settle_remaining_s <= 0.0:
-                    if supervisor.load_state == "parking":
-                        supervisor.servo_mode = "idle"
-                        supervisor.load_state = "parked"
-                        supervisor.contact_impulse += physics.park_stop_contact_force()
-                    elif supervisor.is_sequential and supervisor.transfer_activity > 0.2:
-                        supervisor.servo_mode = "track"
-                    else:
-                        supervisor.servo_mode = "idle"
+            _advance_actuator(plant, supervisor, dt)
 
             transfer_waiting = supervisor.physical_telemetry and supervisor.transfer_delay_s > 0.0
             if transfer_waiting:
@@ -862,7 +952,7 @@ def _render_segment_internal(
                 supervisor.transfer_activity = 0.0
             elif supervisor.transfer_remaining_s > 0.0:
                 if supervisor.physical_telemetry:
-                    supervisor.transfer_activity = 1.0
+                    supervisor.transfer_activity = float(supervisor.heads_loaded)
                 supervisor.transfer_remaining_s = max(0.0, supervisor.transfer_remaining_s - dt)
             else:
                 supervisor.transfer_activity *= decays[0.9991]
@@ -874,32 +964,8 @@ def _render_segment_internal(
                 supervisor.repetition_pressure *= decays[0.9992]
                 supervisor.repetition_variant *= decays[0.9988]
 
-            sectors_per_rev = _command_frequency(drive_profile, supervisor)
-            servo_interval = 1.0 / max((plant.spindle_omega / TAU) * sectors_per_rev, 35.0)
-            plant.servo_wedge_timer_s -= dt
-            if plant.servo_wedge_timer_s <= 0.0:
-                plant.servo_wedge_timer_s += servo_interval
-                error = desired_pos - plant.actuator_pos
-                velocity_error = desired_vel - plant.actuator_vel
-                servo_step = physics.voice_coil_servo_step(
-                    error=error,
-                    velocity_error=velocity_error,
-                    integrator=plant.servo_integrator,
-                    servo_interval=servo_interval,
-                    servo_mode=supervisor.servo_mode,
-                    queue_depth=1 if supervisor.physical_telemetry else supervisor.queue_depth,
-                    retry_activity=0.0 if supervisor.physical_telemetry else supervisor.retry_activity,
-                    fragmentation_activity=0.0 if supervisor.physical_telemetry else supervisor.fragmentation_activity,
-                    directory_activity=0.0 if supervisor.physical_telemetry else supervisor.directory_activity,
-                )
-                plant.servo_integrator = servo_step.integrator
-                torque_delta = servo_step.torque_command - plant.actuator_torque
-                plant.actuator_torque += 0.62 * torque_delta
-                supervisor.wedge_impulse += physics.voice_coil_force_transfer(torque_delta, supervisor.servo_mode)
-            else:
-                plant.actuator_torque *= decays[0.9992]
-
-            if supervisor.is_sequential and supervisor.transfer_activity > 0.2 and supervisor.heads_loaded:
+            if (not supervisor.media_pass and supervisor.is_sequential
+                    and supervisor.transfer_activity > 0.2 and supervisor.heads_loaded):
                 plant.boundary_timer_s -= dt
                 if plant.boundary_timer_s <= 0.0:
                     interval = physics.sequential_track_interval(
@@ -907,22 +973,12 @@ def _render_segment_internal(
                     )
                     plant.boundary_timer_s += interval
                     supervisor.wedge_impulse += physics.sequential_boundary_contact_force(
-                        boundary_gain=acoustic_profile.sequential_boundary_gain,
+                        boundary_gain=acoustic_profile.sequential_boundary_gain * drive_profile.boundary_excitation_gain,
                         rpm_norm=rpm_norm,
                         fragmentation_activity=0.0 if supervisor.physical_telemetry else supervisor.fragmentation_activity,
                     )
             elif not supervisor.physical_telemetry:
                 plant.boundary_timer_s = 0.0
-
-        actuator_step = physics.step_actuator_mechanics(
-            plant.actuator_pos,
-            plant.actuator_vel,
-            plant.actuator_torque,
-            dt,
-        )
-        plant.actuator_vel = actuator_step.velocity
-        plant.actuator_pos = actuator_step.position
-
 
         startup_ramp = physics.motor_startup_current_envelope(supervisor.startup_elapsed_s, startup_active)
         startup_drive_force = physics.spindle_motor_reaction_force(plant.motor_drive, rpm_norm, startup_ramp)
@@ -964,13 +1020,21 @@ def _render_segment_internal(
                 slow_input_scale=0.72,
             )
 
+        # The arm responds directly to current changes and ramp impacts,
+        # before the slower chassis relaxation. Let its own modes ring.
+        plant.coil_state += coil_alpha * (plant.wedge_fast_state - plant.coil_state)
+        coil_force = 0.0 if startup_active else acoustic_profile.impulse_gain * (
+            14.0 * plant.coil_state * (0.86 + 0.28 * plant.actuator_pos)
+            + 6.0 * plant.contact_fast_state
+            + 310.0 * contact_excitation * (state.fs / 44100.0)
+        )
         if acoustic_inputs is not None:
             acoustic_inputs[:, index] = (
-                torque_structure, wedge_force, contact_force, plant.actuator_vel,
+                torque_structure, wedge_force, contact_force, coil_force,
                 0.0 if supervisor.physical_telemetry else supervisor.transfer_activity,
                 0.0 if supervisor.physical_telemetry else supervisor.directory_activity,
                 0.0 if supervisor.physical_telemetry else supervisor.fragmentation_activity,
-                startup_ramp, plant.spindle_phase, rpm_norm, startup_active,
+                startup_ramp, plant.spindle_phase, rpm_norm, startup_active, rotor_gain,
             )
             continue
 
@@ -989,6 +1053,8 @@ def _render_segment_internal(
         plant.windage_low_state = windage_step.primary_state
         plant.windage_high_state = windage_step.secondary_state
         windage = windage_step.signal
+        if not startup_active:
+            windage *= 2.6 + 0.36 * math.sin(plant.spindle_phase)
 
         bearing_step = physics.step_bearing_noise(
             plant.bearing_state,
@@ -1009,8 +1075,19 @@ def _render_segment_internal(
             rpm_norm=rpm_norm,
             startup_active=startup_active,
             platter_gain=mode_bank.platter_gain,
+            running_gain=drive_profile.platter_gain_scale,
+            startup_winding_gain=drive_profile.startup_winding_gain,
+            bearing=bearing,
         )
 
+        if plant.ramp_omega is not None and supervisor.power_state == "starting":
+            winding = drive_profile.startup_winding_gain * max(0.0, 1.0 - rpm_norm) * (
+                math.sin(6 * plant.spindle_phase) + 0.35 * math.sin(12 * plant.spindle_phase)
+            )
+            spindle_tone += winding * min(1.0, rpm_norm) * (0.012 + 0.040 * rpm_norm**2) * mode_bank.platter_gain
+        spindle_tone *= rotor_gain
+        windage *= rotor_gain
+        bearing *= rotor_gain
         source_forces = physics.route_sources_to_structure(
             startup_active=startup_active,
             torque_structure=torque_structure,
@@ -1019,7 +1096,7 @@ def _render_segment_internal(
             windage=windage,
             wedge_force=wedge_force,
             contact_force=contact_force,
-            actuator_vel=plant.actuator_vel,
+            coil_force=coil_force,
             transfer_activity=0.0 if supervisor.physical_telemetry else supervisor.transfer_activity,
             directory_activity=0.0 if supervisor.physical_telemetry else supervisor.directory_activity,
             fragmentation_activity=0.0 if supervisor.physical_telemetry else supervisor.fragmentation_activity,
@@ -1131,8 +1208,20 @@ def _render_block(
     windage_noise_raw: FloatArray,
     with_diagnostics: bool,
 ) -> RenderBlockResult:
-    if frames <= 0:
-        return RenderBlockResult(state=state, samples=np.zeros(0, dtype=np.float64), diagnostics=_empty_trace())
+    if frames < 0:
+        raise ValueError("frames must be nonnegative")
+    if state.deferred_events or scheduled_events:
+        # Carry offsets across both diagnostic and normal renders. Stable
+        # ordering keeps already queued events first at a shared boundary.
+        pending = [*state.deferred_events, *scheduled_events]
+        scheduled_events = []
+        state.deferred_events = []
+        for event, offset in pending:
+            frame = max(0, int(offset))
+            if frame >= frames:
+                state.deferred_events.append((event, frame - frames))
+            else:
+                scheduled_events.append((event, frame))
     if not scheduled_events:
         return _render_segment_internal(
             state,

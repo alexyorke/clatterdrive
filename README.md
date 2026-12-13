@@ -10,9 +10,29 @@
 - It synthesizes drive noise procedurally from the same runtime events.
 - It does **not** use prerecorded HDD sound effects.
 
+The [firmware and physics notes](docs/firmware.md) explain the scheduling,
+read-ahead, recovery, spindle and sampled voice-coil models. They include
+manual references, [calibration results](docs/firmware-results.json) and
+the differences between modeled behavior and real hardware. The controller
+is an open behavioral implementation. It runs no proprietary firmware.
+
+To hear a single drive idle, perform random seeks, then stream a 192 MiB read,
+run the following command. It writes a WAV and a matching controller trace.
+
+```powershell
+uv run python -m tools.firmware_benchmark --profile seagate_ironwolf_pro_16tb --seed 719 --wav drive.wav --trace drive.json
+```
+
 ## Audio Demo
 
+- [Open Drive Lab](docs/audio/lab/index.html) to compare the Ultrastar and IronWolf models with synchronized arm position and voice-coil current.
 - [Listen in the browser](https://alexyorke.github.io/clatterdrive/)
+- [Open the local listening page](docs/index.html) or [compare four file workloads](docs/audio/workloads/index.html).
+
+Listen for the change in pitch as the spindle accelerates, the paired
+clicks as the arm accelerates and brakes, and the sharper stop when the
+arm parks. The metadata demo uses timed requests to the same drive model
+as WebDAV. The seven-second standby demo compresses the power cycle.
 
 Checked-in sample renders:
 

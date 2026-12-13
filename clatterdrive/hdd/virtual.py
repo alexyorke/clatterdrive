@@ -372,6 +372,10 @@ class VirtualHDD:
                 block_count=total_stats.block_count + result.block_count,
                 extent_count=max(total_stats.extent_count, result.extent_count),
                 transfer_ms=total_stats.transfer_ms + result.transfer_ms,
+                servo_ms=total_stats.servo_ms + result.servo_ms,
+                rotation_ms=total_stats.rotation_ms + result.rotation_ms,
+                coil_loss_j=total_stats.coil_loss_j + result.coil_loss_j,
+                media_passes=total_stats.media_passes + result.media_passes,
                 directory_entry_count=max(total_stats.directory_entry_count, result.directory_entry_count),
                 fragmentation_score=max(total_stats.fragmentation_score, result.fragmentation_score),
             )
@@ -719,11 +723,18 @@ class VirtualHDD:
             self._mark_backing_observed(dest_path)
         return self._merge_stats("COPY", *copy_stats)
 
-    def copy_directory_tree(self, source_path: str, dest_path: str) -> Stats:
+    def copy_directory_tree(
+        self, source_path: str, dest_path: str, *, reconcile_destination: bool = True,
+    ) -> Stats:
         source_path = self._resolve_existing_path(source_path)
         dest_path = self.fs._normalize_path(dest_path)
         self.ensure_tree_known(source_path)
-        self.ensure_tree_known(dest_path)
+        if reconcile_destination:
+            self.ensure_tree_known(dest_path)
+        else:
+            # WebDAV has already replaced the host tree. Materializing it here
+            # would preallocate the copy and skip its modeled creation I/O.
+            self._ensure_known_path(self.fs._parent_dir(dest_path))
 
         if source_path not in self.fs.directories:
             return self._empty_stats("COPY")
@@ -831,10 +842,11 @@ class VirtualHDD:
         self._rename_backing_prefix(source_path, dest_path)
         return stats.with_updates(type="MOVE", extents=0)
 
-    def delete_path(self, path: str) -> Stats:
+    def delete_path(self, path: str, *, reconcile_backing: bool = True) -> Stats:
         path = self._resolve_existing_path(path)
-        self._ensure_known_path(path)
-        path = self._resolve_existing_path(path)
+        if reconcile_backing:
+            self._ensure_known_path(path)
+            path = self._resolve_existing_path(path)
         self._invalidate_lookup(path)
         sync_total = self.sync_all()
         operations = self.fs.delete(path)

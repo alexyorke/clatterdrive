@@ -82,6 +82,31 @@ def completion_ids(root_id: str, followers: tuple[str, ...]) -> tuple[str, ...]:
     return (root_id, *followers)
 
 
+def _barrier(request: SchedulerRequest) -> bool:
+    # Treat the simulator's synchronous API as an ordered boundary.
+    return request.sync or request.op_kind == "flush"
+
+
+def _conflict(first: SchedulerRequest, second: SchedulerRequest, block_bytes: int) -> bool:
+    if not (first.is_write or second.is_write):
+        return False
+    return (first.lba < second.lba + size_in_blocks(second.size, block_bytes)
+            and second.lba < first.lba + size_in_blocks(first.size, block_bytes))
+
+
+def dispatchable_tags(
+    queue: tuple[SchedulerRequest, ...], *, block_bytes: int, ncq_depth: int,
+) -> tuple[SchedulerRequest, ...]:
+    """Expose only device-resident tags whose predecessors have completed."""
+    ready: list[SchedulerRequest] = []
+    for index, request in enumerate(queue[:max(1, min(32, ncq_depth))]):
+        if _barrier(request):
+            return (request,) if index == 0 else tuple(ready)
+        if not any(_conflict(prior, request, block_bytes) for prior in queue[:index]):
+            ready.append(request)
+    return tuple(ready)
+
+
 def merge_request(
     queue: tuple[SchedulerRequest, ...],
     incoming: SchedulerRequest,
@@ -90,6 +115,11 @@ def merge_request(
 ) -> tuple[tuple[SchedulerRequest, ...], str | None]:
     updated_queue = list(queue)
     for index, request in enumerate(updated_queue):
+        if _barrier(incoming) or any(
+            _barrier(middle) or _conflict(middle, incoming, block_bytes)
+            for middle in queue[index + 1:]
+        ):
+            continue
         if request.is_write != incoming.is_write or request.op_kind != incoming.op_kind or request.sync != incoming.sync:
             continue
         # Requests begin at block boundaries. Summing two partial-block byte

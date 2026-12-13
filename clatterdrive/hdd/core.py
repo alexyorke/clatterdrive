@@ -3,8 +3,10 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any
 
+from ..hardware_priors import fit_ironwolf_physics
 from ..profiles import DriveProfile
 
 
@@ -71,6 +73,7 @@ class MechanicalState:
     last_access_time: float
     position_updated_at: float
     load_unload_count: int
+    spindle_phase: float | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +168,10 @@ class OperationStats:
     transfer_ms: float = 0.0
     directory_entry_count: int = 0
     fragmentation_score: int = 0
+    servo_ms: float = 0.0
+    rotation_ms: float = 0.0
+    coil_loss_j: float = 0.0
+    media_passes: int = 0
 
     def __getitem__(self, key: str) -> Any:
         if key == "type":
@@ -216,6 +223,10 @@ def merge_operation_stats(op_type: str, *results: OperationStats | None) -> Oper
             block_count=combined.block_count + result.block_count,
             extent_count=combined.extent_count + result.extent_count,
             transfer_ms=combined.transfer_ms + result.transfer_ms,
+            servo_ms=combined.servo_ms + result.servo_ms,
+            rotation_ms=combined.rotation_ms + result.rotation_ms,
+            coil_loss_j=combined.coil_loss_j + result.coil_loss_j,
+            media_passes=combined.media_passes + result.media_passes,
             directory_entry_count=max(combined.directory_entry_count, result.directory_entry_count),
             fragmentation_score=max(combined.fragmentation_score, result.fragmentation_score),
         )
@@ -475,12 +486,37 @@ def startup_trace_step_ms(total_ms: float) -> float:
     return min(10.0, max(3.0, total_ms / 2200.0))
 
 
+@dataclass(frozen=True, slots=True)
+class Spindle:
+    inertia_kg_m2: float
+    viscous_nm_s: float
+    windage_nm_s2: float
+
+    def loss_w(self, omega: float) -> float:
+        return (self.viscous_nm_s + self.windage_nm_s2 * abs(omega)) * omega**2
+
+
+@lru_cache(maxsize=24)
+def spindle_for(profile: DriveProfile) -> Spindle:
+    if profile.hardware_prior == "seagate_ironwolf_pro_16tb":
+        fitted = fit_ironwolf_physics().derived
+        return Spindle(
+            fitted.rotor_inertia_kg_m2, fitted.viscous_drag_coefficient_n_m_s,
+            fitted.windage_drag_coefficient_n_m_s2,
+        )
+    # Effective 3.5-inch platter approximation for unmeasured stacks.
+    inertia = 0.5 * profile.platters * 0.040 * 0.047**2 * profile.spindle_inertia_scale
+    nominal = profile.rpm * math.tau / 60
+    shaft_w = (0.85 + profile.platters * (0.16 if profile.helium else 0.43)) * (profile.rpm / 7200)**2
+    share = 0.34 if profile.helium else 0.60
+    return Spindle(inertia, shaft_w * (1 - share) / nominal**2, shaft_w * share / nominal**3)
+
+
 def rotational_drag_terms(config: HDDCoreConfig) -> tuple[float, float]:
-    platter_factor = max(config.drive_profile.platters - 1, 0)
-    medium_scale = 0.72 if config.drive_profile.helium else 1.0
-    linear_drag = (0.10 + 0.018 * platter_factor) * medium_scale
-    quadratic_drag = (0.42 + 0.055 * platter_factor) * medium_scale
-    return linear_drag, quadratic_drag
+    """Divide Jω' = τ - bω - cω|ω| by J and normalize speed by rated ω."""
+    stack = spindle_for(config.drive_profile)
+    omega = config.target_rpm * math.tau / 60.0
+    return stack.viscous_nm_s / stack.inertia_kg_m2, stack.windage_nm_s2 * omega / stack.inertia_kg_m2
 
 
 def simulate_rotational_transition(
@@ -498,9 +534,9 @@ def simulate_rotational_transition(
 
     sample_count = max(1, math.ceil(total_ms / step_ms))
     duration_s = max(total_ms / 1000.0, 1e-6)
-    sample_dt = max(step_ms / 1000.0, 0.001)
+    sample_dt = duration_s / sample_count
     integration_dt = min(0.002, max(sample_dt / 16.0, 0.0005))
-    max_rpm = max(float(config.target_rpm), float(start_rpm), float(end_rpm), 1.0)
+    max_rpm = max(float(config.target_rpm), 1.0)
     start_norm = max(0.0, float(start_rpm) / max_rpm)
     end_norm = max(0.0, float(end_rpm) / max_rpm)
     linear_drag, quadratic_drag = rotational_drag_terms(config)
@@ -518,7 +554,10 @@ def simulate_rotational_transition(
             while elapsed_s < sample_dt - 1e-12:
                 dt = min(integration_dt, sample_dt - elapsed_s)
                 drag = linear_drag * norm + quadratic_drag * norm * abs(norm)
-                norm = max(0.0, norm + (command - drag) * dt)
+                # Keep trial speeds signed. Clipping at zero makes *every*
+                # over-braked trial appear to meet the final rpm target.
+                midpoint = norm + 0.5 * (command - drag) * dt
+                norm += (command - linear_drag * midpoint - quadratic_drag * midpoint * abs(midpoint)) * dt
                 elapsed_s += dt
             values.append(norm * max_rpm)
         return values
@@ -616,6 +655,14 @@ def startup_rpm_threshold(config: HDDCoreConfig, transition: str, *, start_rpm: 
     return min(float(end_rpm), max(float(start_rpm), floor, threshold))
 
 
+def _sample_ramp(samples: list[float], elapsed_ms: float, duration_ms: float) -> float:
+    if duration_ms <= 0:
+        return samples[-1]
+    tick = min(1.0, max(0.0, elapsed_ms / duration_ms)) * (len(samples) - 1)
+    left = min(int(tick), len(samples) - 2)
+    return samples[left] + (tick - left) * (samples[left + 1] - samples[left])
+
+
 def build_startup_trace_from_stages(
     config: HDDCoreConfig,
     origin: str,
@@ -636,24 +683,12 @@ def build_startup_trace_from_stages(
         stage_windows.append((cursor_ms, cursor_ms + stage.duration_ms, stage))
         cursor_ms += stage.duration_ms
 
-    rpm_windows = [
-        (start_ms, end_ms, stage)
-        for start_ms, end_ms, stage in stage_windows
-        if stage.end_rpm > stage.start_rpm + 1e-6
+    # Controller setpoints change at unlock, acceleration, self-test,
+    # head load and servo lock. Solve the torque for each interval.
+    ramps = [
+        simulate_spin_ramp(config, stage.start_rpm, stage.end_rpm, stage.duration_ms, trace_step_ms)
+        for stage in stages
     ]
-    ramp_start_ms = rpm_windows[0][0] if rpm_windows else 0.0
-    ramp_end_ms = rpm_windows[-1][1] if rpm_windows else 0.0
-    ramp = (
-        simulate_spin_ramp(
-            config,
-            rpm_windows[0][2].start_rpm,
-            rpm_windows[-1][2].end_rpm,
-            ramp_end_ms - ramp_start_ms,
-            trace_step_ms,
-        )
-        if rpm_windows
-        else []
-    )
 
     self_test_start_ms, _self_test_end_ms, self_test_stage = stage_bounds(stage_windows, name="self_test")
     head_load_start_ms, _head_load_end_ms, head_load_stage = stage_bounds(stage_windows, head_load=True)
@@ -692,24 +727,14 @@ def build_startup_trace_from_stages(
     trace: list[StartupTracePoint] = []
 
     for elapsed_ms in trace_times:
-        nominal_stage_name = stages[-1].name
-        stage_end_rpm = stages[-1].end_rpm
-        for _start_ms, end_ms, stage in stage_windows:
+        stage_index = len(stages) - 1
+        for index, (_, end_ms, _) in enumerate(stage_windows):
             if elapsed_ms <= end_ms + 1e-9:
-                nominal_stage_name = stage.name
-                stage_end_rpm = stage.end_rpm
+                stage_index = index
                 break
-
-        if ramp and elapsed_ms < ramp_start_ms:
-            rpm = float(rpm_windows[0][2].start_rpm)
-        elif ramp and elapsed_ms <= ramp_end_ms:
-            ramp_progress = 0.0
-            if ramp_end_ms > ramp_start_ms:
-                ramp_progress = max(0.0, min((elapsed_ms - ramp_start_ms) / (ramp_end_ms - ramp_start_ms), 1.0))
-            ramp_index = min(round(ramp_progress * (len(ramp) - 1)), len(ramp) - 1)
-            rpm = ramp[ramp_index]
-        else:
-            rpm = float(stage_end_rpm)
+        start_ms, _, stage = stage_windows[stage_index]
+        nominal_stage_name = stage.name
+        rpm = _sample_ramp(ramps[stage_index], elapsed_ms - start_ms, stage.duration_ms)
 
         if (
             self_test_trigger_ms is None
@@ -791,7 +816,7 @@ def build_startup_trace_from_stages(
                 stage=stage_name,
                 rpm=rpm,
                 heads_loaded=heads_loaded,
-                is_spinup=ramp_start_ms <= elapsed_ms <= ramp_end_ms if ramp else False,
+                is_spinup=stage.end_rpm > stage.start_rpm,
                 self_test_active=self_test_active,
                 servo_locked=servo_locked,
                 is_calibration=is_calibration,
@@ -869,12 +894,7 @@ def build_spindown_trace_from_stages(
                 break
 
         if stage_index in stage_decays:
-            decay = stage_decays[stage_index]
-            stage_progress = 0.0
-            if stage_end_ms > stage_start_ms:
-                stage_progress = max(0.0, min((elapsed_ms - stage_start_ms) / (stage_end_ms - stage_start_ms), 1.0))
-            decay_index = min(round(stage_progress * (len(decay) - 1)), len(decay) - 1)
-            rpm = decay[decay_index]
+            rpm = _sample_ramp(stage_decays[stage_index], elapsed_ms - stage_start_ms, stage_end_ms - stage_start_ms)
         else:
             rpm = float(stage_end_rpm)
 
@@ -1052,12 +1072,15 @@ def prune_cache(cache_state: CacheState, now: float) -> CacheState:
 
 
 def cache_overlap_blocks(cache_state: CacheState, lba: int, blocks: int) -> int:
-    requested_end = lba + blocks - 1
-    overlap = 0
-    for span in cache_state.spans:
-        if span.start_lba <= lba <= span.end_lba:
-            overlap = max(overlap, min(requested_end, span.end_lba) - lba + 1)
-    return overlap
+    """Count the contiguous cached prefix, including adjacent read/write spans."""
+    cursor = lba
+    for span in sorted(cache_state.spans, key=lambda item: item.start_lba):
+        if span.start_lba > cursor:
+            break
+        cursor = max(cursor, span.end_lba + 1)
+        if cursor >= lba + blocks:
+            break
+    return min(cursor - lba, max(0, blocks))
 
 
 def remember_read(config: HDDCoreConfig, cache_state: CacheState, lba: int, blocks: int, now: float) -> CacheState:
@@ -1088,6 +1111,26 @@ def remember_cached_write(config: HDDCoreConfig, cache_state: CacheState, lba: i
     return replace(pruned, spans=(*pruned.spans, span))
 
 
+def actuator_timing_ms(
+    config: HDDCoreConfig, distance: float, head_switch: bool, *, writing: bool = False,
+) -> tuple[float, float]:
+    """Use one motion/settle budget for the storage and acoustic models."""
+    if distance <= 0:
+        return (config.head_switch_ms if head_switch else 0.0), 0.0
+    motion_ms = config.track_to_track_ms + config.seek_curve_b * math.sqrt(distance)
+    if config.drive_profile.name == "desktop_7200_internal":
+        # Barracuda 7200.14 section 2.6. Anchor adjacent seeks separately from
+        # random seek averages. A tiny virtual disk still has a full stroke.
+        if config.total_cylinders >= 128:
+            motion_ms = max(motion_ms, 1.0 - config.settle_ms)
+        if writing:
+            # Allow 0.2 ms more settling, plus slower travel on longer writes.
+            excess = max(0.0, motion_ms + config.settle_ms - 1.0)
+            motion_ms += 0.8 * excess / max(1.0, config.avg_seek_ms - 1.0)
+            return motion_ms * config.aam_seek_penalty, (config.settle_ms + 0.2) * config.aam_seek_penalty
+    return motion_ms * config.aam_seek_penalty, config.settle_ms * config.aam_seek_penalty
+
+
 def calculate_position_latency(
     config: HDDCoreConfig,
     mechanical: MechanicalState,
@@ -1095,37 +1138,14 @@ def calculate_position_latency(
     block_count: int,
     now: float | None = None,
 ) -> tuple[float, int, int, int, int, Zone]:
-    target_cyl, target_head, target_sector, zone = lba_to_chs(config, target_lba)
-    distance = abs(target_cyl - mechanical.current_cyl)
+    from .firmware import plan_command
 
-    if distance == 0:
-        seek_ms = 0.0
-    else:
-        seek_ms = (
-            config.track_to_track_ms + config.seek_curve_b * math.sqrt(distance) + config.settle_ms
-        ) * config.aam_seek_penalty
-
-    head_switch_ms = config.head_switch_ms if (distance == 0 and target_head != mechanical.current_head) else 0.0
-    skew_blocks = 0
-    if distance > 0:
-        skew_blocks += config.cylinder_skew_blocks
-    elif target_head != mechanical.current_head:
-        skew_blocks += config.track_skew_blocks
-
-    current_zone = zone_for_cyl(config, mechanical.current_cyl)
-    current_phase = mechanical.current_sector / max(current_zone.blocks_per_track, 1)
-    if now is not None and mechanical.current_rpm > 0.0:
-        elapsed_s = max(0.0, now - mechanical.position_updated_at)
-        current_phase = (current_phase + elapsed_s * mechanical.current_rpm / 60.0) % 1.0
-
-    rotational_blocks = ((seek_ms + head_switch_ms) / config.ms_per_rotation) * zone.blocks_per_track
-    phase_sector = current_phase * zone.blocks_per_track
-    current_sector_after_seek = (phase_sector + rotational_blocks + skew_blocks) % zone.blocks_per_track
-    sector_delta = (target_sector - current_sector_after_seek) % zone.blocks_per_track
-    rotational_ms = (sector_delta / zone.blocks_per_track) * config.ms_per_rotation
-
-    transfer_ms = transfer_ms_for_span(config, target_lba, block_count)
-    return seek_ms + head_switch_ms + rotational_ms + transfer_ms, target_cyl, target_head, target_sector, distance, zone
+    plan = plan_command(config, mechanical, target_lba, block_count, now=now)
+    first = plan.steps[0]
+    return (
+        plan.total_ms, first.cyl, first.head, first.sector,
+        abs(first.cyl - mechanical.current_cyl), first.zone,
+    )
 
 
 def transfer_ms_for_span(config: HDDCoreConfig, start_lba: int, block_count: int) -> float:

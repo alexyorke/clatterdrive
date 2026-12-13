@@ -6,6 +6,8 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
 from clatterdrive.audio import HDDAudioEngine
 from clatterdrive.audio.workload import expand_workload_event
 from clatterdrive.storage_events import CompositeStorageEventSink, StorageEventRecorder
@@ -133,6 +135,21 @@ def test_webdav_workload_shape_reaches_audio_event_trace(tmp_path: Path) -> None
             status, _, _ = _request(base_url, "PUT", "/shape/large.bin", b"L" * (128 * 1024))
             assert status in (200, 201, 204)
 
+            # The server can batch the upload into several commands, each of
+            # which can cross a track. Check every block before other uploads
+            # can contribute unrelated writeback events to the trace.
+            provider.vhdd.sync_all()
+            extents = provider.vhdd.fs.files["/shape/large.bin"].extents
+            expected = sorted(block for _, start, count in extents for block in range(start, start + count))
+            recorded: list[int] = []
+            for event in recorder.snapshot():
+                if event.writing and event.op_kind in {"data", "writeback"}:
+                    assert event.media_lba is not None
+                    assert event.transfer_ms > 0
+                    recorded.extend(range(event.media_lba, event.media_lba + event.block_count))
+            assert len(expected) == 32
+            assert sorted(recorded) == expected
+
             status, _, _ = _request(base_url, "MKCOL", "/shape/small")
             assert status == 201
             for index in range(16):
@@ -172,7 +189,6 @@ def test_webdav_workload_shape_reaches_audio_event_trace(tmp_path: Path) -> None
     events = recorder.snapshot()
     metadata_events = [event for event in events if event.op_kind in {"journal", "metadata"}]
     assert len(metadata_events) >= 16
-    assert max(event.block_count for event in events) >= 16
     assert max(event.transfer_ms for event in events) > 0.0
     assert max(event.directory_entry_count for event in events) >= 96
     assert max(event.fragmentation_score for event in events) > 1
@@ -310,6 +326,73 @@ def test_webdav_directory_copy_over_existing_tree_removes_stale_entries(tmp_path
         assert status == 200
         assert body == b"fresh"
         _assert_provider_tree_matches_disk(provider, backing)
+
+@pytest.mark.parametrize("method", ["MOVE", "COPY"])
+def test_collection_replacement_preserves_properties_and_replaces_types(tmp_path: Path, method: str) -> None:
+    backing = tmp_path / "backing"
+    backing.mkdir()
+    with _run_test_server(backing) as (url, provider):
+        for path in ("/src", "/src/dir", "/old%20tree", "/old%20tree/file"):
+            assert _request(url, "MKCOL", path)[0] == 201
+        for path in ("/src/dir/child", "/src/file", "/old%20tree/dir", "/old%20tree/file/stale"):
+            assert _request(url, "PUT", path, path.encode())[0] in (200, 201, 204)
+        props = provider.prop_manager
+        props.write_property("/src/", "tag", b"root")
+        props.write_property("/src/dir/child", "tag", b"child")
+        props.write_property("/old%20tree/file/stale", "tag", b"stale")
+        props.write_property("/src-neighbor", "tag", b"neighbor")
+        status, body, _ = _request(
+            url, method, "/src", headers={"Destination": f"{url}/old%20tree", "Overwrite": "T"},
+        )
+        assert status in (201, 204), body
+        assert (backing / "old tree" / "dir" / "child").read_bytes() == b"/src/dir/child"
+        assert (backing / "old tree" / "file").read_bytes() == b"/src/file"
+        assert props.get_property("/old%20tree/", "tag") == b"root"
+        assert props.get_property("/old%20tree/dir/child", "tag") == b"child"
+        assert props.get_property("/old%20tree/file/stale", "tag") is None
+        assert props.get_property("/src-neighbor", "tag") == b"neighbor"
+        assert props.get_property("/src/dir/child", "tag") == (b"child" if method == "COPY" else None)
+        _assert_provider_tree_matches_disk(provider, backing)
+        assert _request(url, "DELETE", "/old%20tree")[0] in (200, 204)
+        assert props.get_property("/old%20tree/dir/child", "tag") is None
+        _assert_provider_tree_matches_disk(provider, backing)
+
+
+def test_failed_directory_move_restores_displaced_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from clatterdrive.webdav.provider import _replace_backing_path
+
+    source = tmp_path / "left"
+    destination = tmp_path / "right"
+    source.mkdir()
+    destination.mkdir()
+    (destination / "saved").write_bytes(b"preserved")
+    replace = os.replace
+
+    def fail_source_move(src: str, dest: str) -> None:
+        if src == str(source):
+            raise PermissionError("busy")
+        replace(src, dest)
+
+    monkeypatch.setattr(os, "replace", fail_source_move)
+    with pytest.raises(PermissionError, match="busy"):
+        _replace_backing_path(str(source), str(destination))
+    assert (destination / "saved").read_bytes() == b"preserved"
+    assert set(tmp_path.iterdir()) == {source, destination}
+
+
+def test_file_copy_cannot_replace_its_own_parent(tmp_path: Path) -> None:
+    backing = tmp_path / "backing"
+    backing.mkdir()
+    with _run_test_server(backing) as (url, provider):
+        assert _request(url, "MKCOL", "/folder")[0] == 201
+        assert _request(url, "PUT", "/folder/file", b"original")[0] == 201
+        status, _, _ = _request(
+            url, "COPY", "/folder/file", headers={"Destination": f"{url}/folder", "Overwrite": "T"},
+        )
+        assert status == 403
+        assert (backing / "folder" / "file").read_bytes() == b"original"
+        _assert_provider_tree_matches_disk(provider, backing)
+
 
 def test_webdav_randomized_tree_operations_keep_simulator_in_sync(tmp_path: Path) -> None:
     random.seed(11)

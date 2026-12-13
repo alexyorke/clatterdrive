@@ -22,20 +22,20 @@
 <body>
   <main>
     <h1>ClatterDrive Workload Audio Samples</h1>
-    <p class="intro">Captured from simulated file workloads. Physical storage events are expanded into proportional audio burstlets at render time. The reference player keeps the original metadata storm nearby for comparison.</p>
+    <p class="intro">Each physical storage event drives one audio command. These demos space the commands out for listening. Download the event trace to see the seek distances and transfer times.</p>
       <section class="scenario">
-        <h2>Original Metadata Storm Reference</h2>
-        <p>The checked-in default storm motif that the workload captures are tuned around.</p>
+        <h2>Scripted metadata storm</h2>
+        <p>Compare these scripted seeks on a bare drive with the file operations on a case-mounted drive below.</p>
         <audio controls preload="metadata" src="../metadata-storm.wav"></audio>
       </section>
 
       <section class="scenario">
         <h2>Large Sequential Write</h2>
-        <p>One contiguous multi-megabyte file: a short metadata preamble followed by smoother writeback.</p>
+        <p>One large file starts with a few metadata updates, then settles into sequential writing.</p>
         <audio controls preload="metadata" src="large-sequential-write.wav"></audio>
         <dl>
-          <div><dt>Physical events</dt><dd>5</dd></div>
-          <div><dt>Audio burstlets</dt><dd>15</dd></div>
+          <div><dt>Physical events</dt><dd>8</dd></div>
+          <div><dt>Audio commands</dt><dd>8</dd></div>
           <div><dt>Metadata events</dt><dd>4</dd></div>
           <div><dt>Max fragmentation</dt><dd>1</dd></div>
           <div><dt>RMS</dt><dd>0.0500</dd></div>
@@ -45,12 +45,12 @@
       </section>
       <section class="scenario">
         <h2>Small File Metadata Storm</h2>
-        <p>Many tiny creates in one directory: dense journal, dentry, inode, and bitmap burstlets.</p>
+        <p>Creating 96 small files in one folder triggers short seeks between the journal and directory records.</p>
         <audio controls preload="metadata" src="small-file-metadata-storm.wav"></audio>
         <dl>
-          <div><dt>Physical events</dt><dd>149</dd></div>
-          <div><dt>Audio burstlets</dt><dd>429</dd></div>
-          <div><dt>Metadata events</dt><dd>137</dd></div>
+          <div><dt>Physical events</dt><dd>155</dd></div>
+          <div><dt>Audio commands</dt><dd>155</dd></div>
+          <div><dt>Metadata events</dt><dd>141</dd></div>
           <div><dt>Max fragmentation</dt><dd>1</dd></div>
           <div><dt>RMS</dt><dd>0.0500</dd></div>
           <div><dt>p95 lag</dt><dd>0.0 ms</dd></div>
@@ -59,12 +59,12 @@
       </section>
       <section class="scenario">
         <h2>Fragmented Rewrite Churn</h2>
-        <p>Delete holes, rewrite, and read back: seeks become more irregular as extent count rises.</p>
+        <p>Deleting alternate files leaves gaps. A later write uses those gaps, splitting the file across extents.</p>
         <audio controls preload="metadata" src="fragmented-rewrite-churn.wav"></audio>
         <dl>
-          <div><dt>Physical events</dt><dd>93</dd></div>
-          <div><dt>Audio burstlets</dt><dd>349</dd></div>
-          <div><dt>Metadata events</dt><dd>78</dd></div>
+          <div><dt>Physical events</dt><dd>87</dd></div>
+          <div><dt>Audio commands</dt><dd>87</dd></div>
+          <div><dt>Metadata events</dt><dd>79</dd></div>
           <div><dt>Max fragmentation</dt><dd>11</dd></div>
           <div><dt>RMS</dt><dd>0.0500</dd></div>
           <div><dt>p95 lag</dt><dd>0.0 ms</dd></div>
@@ -73,11 +73,11 @@
       </section>
       <section class="scenario">
         <h2>Sync Heavy Flushes</h2>
-        <p>Small forced writes and metadata updates: tighter flush hits and repeated journal commits.</p>
+        <p>Each small write waits for a flush, followed by an update to the modification time.</p>
         <audio controls preload="metadata" src="sync-heavy-flushes.wav"></audio>
         <dl>
           <div><dt>Physical events</dt><dd>173</dd></div>
-          <div><dt>Audio burstlets</dt><dd>567</dd></div>
+          <div><dt>Audio commands</dt><dd>173</dd></div>
           <div><dt>Metadata events</dt><dd>149</dd></div>
           <div><dt>Max fragmentation</dt><dd>1</dd></div>
           <div><dt>RMS</dt><dd>0.0500</dd></div>

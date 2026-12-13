@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import random
+from bisect import bisect_left
 import shutil
 import wave
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +16,7 @@ from clatterdrive.audio import HDDAudioEngine, HDDAudioEvent
 from clatterdrive.hdd import HDDLatencyModel, StartupTracePoint
 from clatterdrive.profiles import AcousticProfile, DriveProfile
 from clatterdrive.runtime.deps import NoOpSleeper, RuntimeDeps
+from clatterdrive.storage_events import StorageEventRecorder
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,16 +49,6 @@ def _load_power_on_trace(drive_profile: str | DriveProfile | None = None) -> Pow
         model.stop()
     total_s = (trace[-1].time_ms / 1000.0) if trace else 0.0
     return trace, total_s
-
-
-POWER_ON_TRACE_CACHE: dict[str, PowerOnTrace] = {}
-
-
-def _power_on_trace_for(engine: HDDAudioEngine) -> PowerOnTrace:
-    profile_name = engine.synthesizer.drive_profile.name
-    if profile_name not in POWER_ON_TRACE_CACHE:
-        POWER_ON_TRACE_CACHE[profile_name] = _load_power_on_trace(profile_name)
-    return POWER_ON_TRACE_CACHE[profile_name]
 
 
 def render_chunk(engine: HDDAudioEngine, frames: int) -> FloatArray:
@@ -165,74 +158,73 @@ def update_startup_only(engine: HDDAudioEngine, t: float, emitted_flags: set[str
     )
 
 
+@lru_cache(maxsize=12)
+def _power_demo(profile: DriveProfile, wake: bool) -> tuple[HDDAudioEvent, ...]:
+    """Replay power observations through the same firmware as the mounted volume."""
+    clock = ScriptClock()
+    recorder = StorageEventRecorder()
+    blocks = 2_621_440
+    model = HDDLatencyModel(
+        addressable_blocks=blocks, latency_scale=0, drive_profile=profile,
+        event_sink=recorder, automatic_maintenance=False, enable_retry_recovery=False,
+        start_ready=wake, deps=RuntimeDeps(clock=clock),
+    )
+
+    def replay(kind: str, points: list[StartupTracePoint], start: float, duration: float) -> None:
+        previous = 0.0
+        for point in points:
+            clock.current_time = start + duration * point.time_ms / points[-1].time_ms
+            model.apply_power_sample(kind, point, point.time_ms - previous)
+            previous = point.time_ms
+
+    try:
+        if wake:
+            recorder.publish_event(HDDAudioEvent(
+                profile.rpm, 0, target_track=0.0, heads_loaded=True, power_state="active",
+            ))
+            stages = model._build_spindown_sequence_locked()
+            replay("spindown", model._build_spindown_trace_from_stages(stages), 1.0, 2.0)
+        origin = "standby" if wake else "power_on"
+        stages = model._build_startup_sequence(origin)
+        startup = model._build_startup_trace_from_stages(origin, stages)
+        start = 3.8 if wake else 0.85
+        duration = 1.6 if wake else startup[-1].time_ms / 1000
+        replay("startup", startup, start, duration)
+        ready = start + duration
+        model.power_state = "active"
+        model.ready_event.set()
+        rng = random.Random(19 if wake else 7)
+        for index in range(10 if wake else 20):
+            clock.current_time = ready + 0.05 + index * (0.115 if wake else 0.09)
+            lba = rng.randrange(blocks) if index % 3 == 0 else rng.randrange(blocks // 16)
+            stats = model.submit_physical_access(lba, 4096, False, op_kind="metadata")
+            model.position_updated_at = clock.now() + stats.total_ms / 1000
+        if not wake:
+            # Shorten just the user's wait before the idle unload timer.
+            clock.current_time = ready + 3.6
+            model.unload_after_s = 1.5
+            model._background_power_step()
+        return tuple(recorder.snapshot())
+    finally:
+        model.stop()
+
+
+def _publish_power_block(engine: HDDAudioEngine, t: float, *, wake: bool) -> None:
+    if engine.time_origin is None:
+        engine.time_origin = 0.0
+    events = _power_demo(engine.synthesizer.drive_profile, wake)
+    # Use integer frame boundaries to avoid skipped or duplicated observations.
+    frame = round(t * engine.fs)
+    first = bisect_left(events, frame, key=lambda event: round(event.emitted_at * engine.fs))
+    for index in range(first, len(events)):
+        event = events[index]
+        if round(event.emitted_at * engine.fs) >= frame + engine.chunk_size:
+            break
+        engine.publish_event(event)
+
+
 def update_spinup_idle(engine: HDDAudioEngine, t: float, emitted_flags: set[str]) -> None:
-    target_rpm = float(engine.synthesizer.drive_profile.rpm)
-    power_on_trace, power_on_total_s = _power_on_trace_for(engine)
-    startup_delay_s = 0.85
-    if t < startup_delay_s:
-        return
-
-    startup_elapsed = t - startup_delay_s
-    if startup_elapsed < power_on_total_s and power_on_trace:
-        step_ms = power_on_trace[1].time_ms - power_on_trace[0].time_ms if len(power_on_trace) > 1 else 20.0
-        trace_index = min(round((startup_elapsed * 1000.0) / max(step_ms, 1.0)), len(power_on_trace) - 1)
-        point = power_on_trace[trace_index]
-        if point.seek_distance > 0.0:
-            engine.emit_telemetry(
-                point.rpm,
-                seek_trigger=True,
-                seek_dist=point.seek_distance,
-                queue_depth=1,
-                op_kind="metadata",
-                is_spinup=point.is_spinup,
-            )
-        if point.is_calibration:
-            engine.emit_telemetry(
-                point.rpm,
-                is_cal=True,
-                queue_depth=1,
-                op_kind="metadata",
-                is_spinup=point.is_spinup,
-            )
-        if point.seek_distance <= 0.0 and not point.is_calibration:
-            engine.emit_telemetry(
-                point.rpm,
-                queue_depth=1,
-                op_kind="data",
-                is_spinup=point.is_spinup,
-            )
-        return
-
-    ready_elapsed = startup_elapsed - power_on_total_s
-    if ready_elapsed < 1.9:
-        step = int(ready_elapsed * 11)
-        event_key = f"post-ready-{step}"
-        if event_key in emitted_flags:
-            return
-        emitted_flags.add(event_key)
-        if step % 6 == 0:
-            engine.emit_telemetry(target_rpm, seek_trigger=True, seek_dist=180, queue_depth=2, op_kind="metadata")
-            return
-        if step % 4 == 0:
-            engine.emit_telemetry(target_rpm, seek_trigger=True, seek_dist=64, queue_depth=2, op_kind="journal")
-            return
-        engine.emit_telemetry(target_rpm, is_seq=True, queue_depth=1, op_kind="metadata")
-        return
-
-    idle_elapsed = ready_elapsed - 1.9
-    if idle_elapsed < 1.7:
-        calibrate = False
-        if idle_elapsed >= 0.7 and "idle-cal" not in emitted_flags:
-            emitted_flags.add("idle-cal")
-            calibrate = True
-        engine.emit_telemetry(target_rpm, is_cal=calibrate, queue_depth=1, op_kind="metadata")
-        return
-
-    park = False
-    if "park" not in emitted_flags:
-        emitted_flags.add("park")
-        park = True
-    engine.emit_telemetry(target_rpm, is_park=park, queue_depth=1, op_kind="metadata")
+    _publish_power_block(engine, t, wake=False)
 
 
 def update_sequential_read(engine: HDDAudioEngine, t: float, emitted_flags: set[str]) -> None:
@@ -315,84 +307,46 @@ def update_copy_heavy(engine: HDDAudioEngine, t: float, emitted_flags: set[str])
 
 
 def update_idle_to_standby_wake(engine: HDDAudioEngine, t: float, emitted_flags: set[str]) -> None:
-    target_rpm = float(engine.synthesizer.drive_profile.rpm)
-    if t < 1.0:
-        engine.emit_telemetry(target_rpm, is_seq=True, queue_depth=1, op_kind="data")
-        return
-    if t < 1.4:
-        if "park" not in emitted_flags:
-            emitted_flags.add("park")
-            engine.emit_telemetry(target_rpm, is_park=True, queue_depth=1, op_kind="metadata")
-        else:
-            engine.emit_telemetry(target_rpm, queue_depth=1, op_kind="metadata")
-        return
-    if t < 3.8:
-        engine.emit_telemetry(0.0, queue_depth=1, op_kind="metadata")
-        return
-    wake_elapsed = t - 3.8
-    if wake_elapsed < 1.6:
-        wake_step = int(wake_elapsed * 10)
-        event_key = f"wake-{wake_step}"
-        if event_key in emitted_flags:
-            return
-        emitted_flags.add(event_key)
-        phase = wake_elapsed / 1.6
-        rpm = max(180.0, target_rpm * (0.05 + 0.95 * phase * phase))
-        if wake_step % 5 == 2:
-            engine.emit_telemetry(rpm, is_cal=True, queue_depth=1, op_kind="metadata", is_spinup=True)
-            return
-        engine.emit_telemetry(rpm, queue_depth=1, op_kind="metadata", is_spinup=True)
-        return
-    if wake_elapsed < 2.8:
-        step = int(wake_elapsed * 8)
-        event_key = f"post-wake-{step}"
-        if event_key in emitted_flags:
-            return
-        emitted_flags.add(event_key)
-        if step % 3 == 0:
-            engine.emit_telemetry(target_rpm, seek_trigger=True, seek_dist=180, queue_depth=2, op_kind="metadata")
-        else:
-            engine.emit_telemetry(target_rpm, seek_trigger=True, seek_dist=40, queue_depth=2, op_kind="journal")
-        return
-    engine.emit_telemetry(target_rpm, is_seq=True, queue_depth=2, op_kind="data")
+    _publish_power_block(engine, t, wake=True)
 
 
 def update_metadata_storm(engine: HDDAudioEngine, t: float, emitted_flags: set[str]) -> None:
-    target_rpm = float(engine.synthesizer.drive_profile.rpm)
-    step = int(t * 22)
-    event_key = f"meta-{step}"
-    if event_key in emitted_flags:
+    if "storm" in emitted_flags:
         return
-    emitted_flags.add(event_key)
-    if step % 11 == 0:
-        engine.emit_telemetry(target_rpm, is_cal=True, queue_depth=1, op_kind="metadata")
-        return
-    if step % 7 == 0:
-        engine.emit_telemetry(
-            target_rpm,
-            seek_trigger=True,
-            seek_dist=220 + ((step * 19) % 120),
-            queue_depth=3,
-            op_kind="flush",
-            is_flush=True,
-        )
-        return
-    if step % 3 == 0:
-        engine.emit_telemetry(
-            target_rpm,
-            seek_trigger=True,
-            seek_dist=80 + ((step * 17) % 120),
-            queue_depth=2,
-            op_kind="journal",
-        )
-        return
-    engine.emit_telemetry(
-        target_rpm,
-        seek_trigger=True,
-        seek_dist=28 + ((step * 41) % 220),
-        queue_depth=2 + (step % 3),
-        op_kind="metadata",
+    emitted_flags.add("storm")
+    # Script directory locality and pauses, then let the same physical model
+    # as WebDAV determine seek direction, braking time and rotational waits.
+    # Scheduling the whole sequence avoids quantizing requests to audio blocks.
+    clock = ScriptClock(t)
+    rng = random.Random(23)
+    blocks = 2_621_440
+    model = HDDLatencyModel(
+        addressable_blocks=blocks, latency_scale=0, drive_profile=engine.synthesizer.drive_profile,
+        event_sink=engine, automatic_maintenance=False, enable_retry_recovery=False,
+        deps=RuntimeDeps(clock=clock),
     )
+    try:
+        while clock.current_time < 5.8:
+            directory = rng.randrange(blocks // 10, blocks * 9 // 10)
+            requests = [("journal", rng.randrange(8000))]
+            for _ in range(rng.randint(3, 10)):
+                requests.append(("metadata", directory + rng.randrange(-48000, 48000)))
+            requests.append(("flush", rng.randrange(8000)))
+            for kind, lba in requests:
+                # A journal commit is a real sector write with FUA. An empty
+                # cache flush on its own would cause no mechanical activity.
+                commit = kind == "flush"
+                stats = model.submit_physical_access(
+                    lba, 4096, True, op_kind="journal" if commit else kind, force_unit_access=commit,
+                )
+                # With sleeps disabled the script owns the completion clock.
+                clock.current_time += stats.total_ms / 1000
+                model.position_updated_at = clock.current_time
+                if clock.current_time >= 5.8:
+                    return
+            clock.current_time += rng.uniform(0.025, 0.19)
+    finally:
+        model.stop()
 
 
 EXTRA_SCENARIOS: tuple[tuple[str, float, ScenarioUpdater, int], ...] = (

@@ -73,8 +73,10 @@ class _WaveTeeRecorder:
         self._writer.writeframes(pcm.tobytes())
 
     def close(self) -> None:
-        self._writer.close()
-        self._file.close()
+        try:
+            self._writer.close()
+        finally:
+            self._file.close()
 
 
 class HDDAudioSynthesizer:
@@ -100,7 +102,6 @@ class HDDAudioSynthesizer:
         self.acoustic_profile: AcousticProfile
         self.mode_bank: AudioModeBank
         self.state: AudioRenderState
-        self._deferred_events: list[ScheduledEvent] = []
 
         resolved_drive, resolved_acoustic = resolve_selected_profiles(drive_profile, acoustic_profile)
         self.drive_profile = resolved_drive
@@ -117,8 +118,8 @@ class HDDAudioSynthesizer:
         return self.state.spindle_omega * 60.0 / (2.0 * np.pi)
 
     @property
-    def pending_impulses(self) -> tuple[Any, ...]:
-        return ()
+    def pending_impulses(self) -> tuple[ScheduledEvent, ...]:
+        return tuple(self.state.deferred_events)
 
     def configure_profiles(
         self,
@@ -130,7 +131,6 @@ class HDDAudioSynthesizer:
         self.acoustic_profile = resolved_acoustic
         self.mode_bank = build_mode_bank(self.drive_profile, self.fs, self.acoustic_profile)
         self.state = reinitialize_mode_state(self.state, self.mode_bank, self.acoustic_profile)
-        self._deferred_events.clear()
 
     def apply_event(self, event: HDDAudioEvent, start_frame: int = 0) -> None:
         self.state = apply_audio_event(
@@ -159,43 +159,21 @@ class HDDAudioSynthesizer:
             values += ((mixed >> np.uint64(11)).astype(np.float64) * (1.0 / (1 << 53))) * 2.0 - 1.0
         return values / 3.0
 
-    def _prepare_scheduled_events(
-        self,
-        frames: int,
-        scheduled_events: Sequence[ScheduledEvent],
-    ) -> list[ScheduledEvent]:
-        all_events = [*self._deferred_events, *scheduled_events]
-        immediate: list[ScheduledEvent] = []
-        deferred: list[ScheduledEvent] = []
-        for event, start_frame in all_events:
-            frame_index = int(start_frame)
-            if frame_index >= frames:
-                deferred.append((event, frame_index - frames))
-            else:
-                immediate.append((event, max(0, frame_index)))
-        self._deferred_events = deferred
-        immediate.sort(key=lambda item: item[1])
-        return immediate
-
     def render_chunk(
         self,
         frames: int,
         scheduled_events: Sequence[ScheduledEvent] = (),
     ) -> FloatArray:
-        if frames <= 0:
-            return np.zeros(0, dtype=np.float64)
-
         frame_origin = self.state.sample_clock
         bearing_noise = self._noise_block(frame_origin, frames, salt=17)
         windage_noise = self._noise_block(frame_origin, frames, salt=29)
-        scheduled_now = self._prepare_scheduled_events(frames, scheduled_events)
         self.state, chunk = render_audio_chunk(
             self.state,
             self.mode_bank,
             self.drive_profile,
             self.acoustic_profile,
             frames,
-            scheduled_events=scheduled_now,
+            scheduled_events=list(scheduled_events),
             bearing_noise_raw=bearing_noise,
             windage_noise_raw=windage_noise,
         )
@@ -206,20 +184,16 @@ class HDDAudioSynthesizer:
         frames: int,
         scheduled_events: Sequence[ScheduledEvent] = (),
     ) -> AudioDiagnosticTrace:
-        if frames <= 0:
-            return concatenate_diagnostic_traces(())
-
         frame_origin = self.state.sample_clock
         bearing_noise = self._noise_block(frame_origin, frames, salt=17)
         windage_noise = self._noise_block(frame_origin, frames, salt=29)
-        scheduled_now = self._prepare_scheduled_events(frames, scheduled_events)
         self.state, _chunk, diagnostics = render_audio_diagnostic_chunk(
             self.state,
             self.mode_bank,
             self.drive_profile,
             self.acoustic_profile,
             frames,
-            scheduled_events=scheduled_now,
+            scheduled_events=list(scheduled_events),
             bearing_noise_raw=bearing_noise,
             windage_noise_raw=windage_noise,
         )
@@ -284,6 +258,10 @@ class HDDAudioEngine:
         self.configure_tee(tee_path)
 
     def configure_tee(self, tee_path: str | None) -> None:
+        with self.render_lock:
+            self._configure_tee_locked(tee_path)
+
+    def _configure_tee_locked(self, tee_path: str | None) -> None:
         normalized = None
         if tee_path is not None:
             candidate = tee_path.strip()
@@ -330,9 +308,9 @@ class HDDAudioEngine:
                 is_flush=is_flush,
                 is_spinup=is_spinup,
                 power_state="active" if rpm > 0.0 else "standby",
-                heads_loaded=not is_park,
+                heads_loaded=rpm > 0.0 and not is_park and not is_spinup,
                 servo_mode=servo_mode,
-                track_delta=min(max(seek_dist / 1200.0, 0.0), 1.0) if seek_trigger else 0.0,
+                track_delta=min(max(seek_dist / 1200.0, -1.0), 1.0) if seek_trigger else 0.0,
                 motion_duration_ms=2.4 if seek_trigger else 0.0,
                 settle_duration_ms=1.5 if (seek_trigger or is_cal or is_park) else 0.0,
                 transfer_activity=(
@@ -357,15 +335,18 @@ class HDDAudioEngine:
         drive_profile: str | DriveProfile | None = None,
         acoustic_profile: str | AcousticProfile | None = None,
     ) -> None:
-        self.synthesizer.configure_profiles(drive_profile=drive_profile, acoustic_profile=acoustic_profile)
+        with self.render_lock:
+            self.synthesizer.configure_profiles(drive_profile=drive_profile, acoustic_profile=acoustic_profile)
 
     def _schedule_events_for_chunk(self, frames: int) -> list[ScheduledEvent]:
+        if not frames:
+            return []
         events = self.events.drain()
         if not events:
             return []
 
         if self.time_origin is None:
-            self.time_origin = min(event.emitted_at for event in events)
+            self.time_origin = min(event.emitted_at for event in events) - self.render_frame_cursor / self.fs
 
         scheduled: list[ScheduledEvent] = []
         for event in events:
@@ -389,7 +370,7 @@ class HDDAudioEngine:
         return scheduled
 
     def audio_lag_snapshot(self) -> dict[str, float | int]:
-        samples = sorted(self._audio_lag_samples_ms)
+        samples = sorted(self._audio_lag_samples_ms.copy())
         if not samples:
             return {
                 "event_count": 0,
@@ -531,6 +512,10 @@ class HDDAudioEngine:
         # About 93 ms of bounded lookahead at 44.1 kHz, plus device latency.
         for _ in range(4):
             self._live_chunks.append(self.render_chunk(self.chunk_size))
+        # The next producer block covers the most recently elapsed interval.
+        # Counting the prebuffer as elapsed wall time forces every new event
+        # to frame zero, collapsing closely spaced seeks into one command.
+        self._anchor_producer_clock()
         self._live_render_thread = threading.Thread(
             target=self._live_render_loop, name="clatterdrive-audio-render", daemon=True,
         )
@@ -549,19 +534,28 @@ class HDDAudioEngine:
         self.render_frame_cursor = 0
         self.last_render_at = self.clock.now()
 
+    def _anchor_producer_clock(self) -> None:
+        self.time_origin = self.clock.now() - (self.render_frame_cursor + self.chunk_size) / self.fs
+
     def _headless_render_loop(self) -> None:
         frame_period_s = self.chunk_size / self.fs
-        while not self._headless_stop_event.is_set():
-            started_at = self.clock.now()
-            self.render_chunk(self.chunk_size)
-            elapsed_s = max(0.0, self.clock.now() - started_at)
-            self._headless_stop_event.wait(max(0.0, frame_period_s - elapsed_s))
+        deadline = self.clock.now()
+        try:
+            while not self._headless_stop_event.is_set():
+                self.render_chunk(self.chunk_size)
+                deadline += frame_period_s
+                self._headless_stop_event.wait(max(0.0, deadline - self.clock.now()))
+        except Exception as exc:
+            self._live_render_error = exc
+            self._headless_stop_event.set()
 
     def _start_headless_render_loop(self) -> None:
         if self.tee_recorder is None or self._headless_render_thread is not None:
             return
         self._headless_stop_event.clear()
+        self._live_render_error = None
         self._reset_render_clock()
+        self._anchor_producer_clock()
         self._headless_render_thread = threading.Thread(
             target=self._headless_render_loop,
             name="clatterdrive-audio-tee",
@@ -615,6 +609,7 @@ class HDDAudioEngine:
             self._start_live_render_loop()
             stream.start()
         except Exception as exc:
+            self.output_enabled = False
             self._stop_live_render_loop()
             stream = locals().get("stream")
             if stream is not None:
@@ -645,12 +640,19 @@ class HDDAudioEngine:
                         self.stream = None
         finally:
             self._stop_live_render_loop()
-        if self.tee_recorder is not None:
-            self.tee_recorder.close()
-            self.tee_recorder = None
-        self.last_render_at = None
-        self.time_origin = None
-        self.render_frame_cursor = 0
+            with self.render_lock:
+                recorder, self.tee_recorder = self.tee_recorder, None
+                self.last_render_at = None
+                self.time_origin = None
+                self.render_frame_cursor = 0
+                self.output_enabled = False
+                self.events.drain()
+                self.synthesizer.state = initialize_render_state(
+                    self.fs, self.synthesizer.mode_bank, self.synthesizer.acoustic_profile,
+                )
+                self._live_chunks.clear()
+                if recorder is not None:
+                    recorder.close()
 
 _runtime_engine: HDDAudioEngine | None = None
 
